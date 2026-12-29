@@ -3,6 +3,12 @@ import Foundation
 protocol BuiltInAssetResolver: AnyObject {
     func use(bundle: Bundle, embedded: URL?)
     func copyIfMatches(assetPath: String, expectedHash: String, destination: String) -> Bool
+    /// Runs the copies of one install, which may come from several threads.
+    func batch(_ body: () throws -> Void) rethrows
+}
+
+extension BuiltInAssetResolver {
+    func batch(_ body: () throws -> Void) rethrows { try body() }
 }
 
 final class IOSBuiltInAssetResolver: BuiltInAssetResolver {
@@ -27,6 +33,9 @@ final class IOSBuiltInAssetResolver: BuiltInAssetResolver {
     // written: one OTA's copies share one lookup and one read of the index.
     private var cachedPackageIdentity: (bundlePath: String, identity: String)?
     private var cachedIndex: CachedIndex?
+    // Inside a batch, the index is written once, at its end.
+    private var batches = 0
+    private var hasUnwrittenIndex = false
 
     init(cacheURL: URL, defaultBundle: @escaping () -> Bundle = { RuntimeConfiguration.shared.bundle },
          artifactEntryPath: String,
@@ -49,39 +58,68 @@ final class IOSBuiltInAssetResolver: BuiltInAssetResolver {
         expectedHash: String,
         destination: String
     ) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-
         guard FileUtilities.normalizedRelativePath(from: assetPath) == assetPath else {
             return false
         }
+        // The lock covers the index, not the copies, which run side by side.
+        lock.lock()
+        let bundle = self.bundle
+        let launchEmbeddedURL = self.launchEmbeddedURL
         let packageIdentity = packageIdentity(for: bundle)
-        var index = readIndex(packageIdentity: packageIdentity)
+        let cachedLocator = readIndex(packageIdentity: packageIdentity).locators[assetPath]
+        lock.unlock()
 
-        if let cachedLocator = index.locators[assetPath],
+        if let cachedLocator,
            copyLocatorIfMatches(
             cachedLocator,
+            in: bundle,
             expectedHash: expectedHash,
             destination: destination
            ) {
             return true
         }
 
-        guard let locator = resolveLocator(assetPath: assetPath),
+        guard let locator = resolveLocator(assetPath: assetPath, in: bundle, launchEmbeddedURL: launchEmbeddedURL),
+              locator != cachedLocator,
               copyLocatorIfMatches(
                 locator,
+                in: bundle,
                 expectedHash: expectedHash,
                 destination: destination
               ) else {
             return false
         }
 
+        lock.lock()
+        defer { lock.unlock() }
+        var index = readIndex(packageIdentity: packageIdentity)
         index.locators[assetPath] = locator
-        writeIndex(index)
+        cachedIndex = index
+        if batches > 0 {
+            hasUnwrittenIndex = true
+        } else {
+            writeIndex(index)
+        }
         return true
     }
 
-    private func resolveLocator(assetPath: String) -> String? {
+    func batch(_ body: () throws -> Void) rethrows {
+        lock.lock()
+        batches += 1
+        lock.unlock()
+        defer {
+            lock.lock()
+            batches -= 1
+            if batches == 0, hasUnwrittenIndex, let cachedIndex {
+                hasUnwrittenIndex = false
+                writeIndex(cachedIndex)
+            }
+            lock.unlock()
+        }
+        try body()
+    }
+
+    private func resolveLocator(assetPath: String, in bundle: Bundle, launchEmbeddedURL: URL?) -> String? {
         if assetPath == artifactEntryPath {
             guard let bundleURL = launchEmbeddedURL ?? embeddedURL(bundle),
                   let relativePath = relativePath(of: bundleURL, inside: bundle.bundleURL) else {
@@ -101,10 +139,11 @@ final class IOSBuiltInAssetResolver: BuiltInAssetResolver {
 
     private func copyLocatorIfMatches(
         _ locator: String,
+        in bundle: Bundle,
         expectedHash: String,
         destination: String
     ) -> Bool {
-        guard let sourceURL = sourceURL(for: locator), isRegularFile(sourceURL) else {
+        guard let sourceURL = sourceURL(for: locator, in: bundle), isRegularFile(sourceURL) else {
             return false
         }
         let destinationURL = URL(fileURLWithPath: destination)
@@ -131,7 +170,7 @@ final class IOSBuiltInAssetResolver: BuiltInAssetResolver {
         }
     }
 
-    private func sourceURL(for locator: String) -> URL? {
+    private func sourceURL(for locator: String, in bundle: Bundle) -> URL? {
         if locator.hasPrefix("bundle:") {
             let relativePath = String(locator.dropFirst("bundle:".count))
             let sourceURL = bundle.bundleURL.appendingPathComponent(relativePath).standardizedFileURL

@@ -5,8 +5,8 @@ import CryptoKit
  * Utility class for file hash operations
  */
 class HashUtils {
-    /// Buffer size for file reading operations (64KB for optimal I/O performance)
-    private static let BUFFER_SIZE = 65536
+    /// Buffer size for file reading operations
+    private static let BUFFER_SIZE = 256 * 1024
 
     /**
      * Calculates SHA256 hash of a file
@@ -24,26 +24,27 @@ class HashUtils {
         }
 
         var hasher = SHA256()
-
-        // Read file in chunks with autoreleasepool for memory efficiency
-        do {
-            while try autoreleasepool(invoking: {
-                guard let data = try FileUtilities.readUpToCount(
-                    from: fileHandle,
-                    count: BUFFER_SIZE
-                ), !data.isEmpty else {
-                    return false
-                }
-                hasher.update(data: data)
-                return true
-            }) { }
-        } catch {
-            NSLog("[HashUtils] Failed to read file: \(fileURL.path): \(error)")
-            return nil
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: BUFFER_SIZE, alignment: 16)
+        defer { buffer.deallocate() }
+        while true {
+            let count = read(fileHandle.fileDescriptor, buffer.baseAddress, BUFFER_SIZE)
+            if count == 0 { break }
+            if count < 0 {
+                if errno == EINTR { continue }
+                NSLog("[HashUtils] Failed to read file: \(fileURL.path): \(String(cString: strerror(errno)))")
+                return nil
+            }
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: buffer[..<count]))
         }
 
-        let digest = hasher.finalize()
-        return digest.map { String(format: "%02x", $0) }.joined()
+        let digits = Array("0123456789abcdef".utf8)
+        var hex = [UInt8]()
+        hex.reserveCapacity(SHA256.byteCount * 2)
+        for byte in hasher.finalize() {
+            hex.append(digits[Int(byte >> 4)])
+            hex.append(digits[Int(byte & 0x0f)])
+        }
+        return String(decoding: hex, as: UTF8.self)
     }
 
     /**

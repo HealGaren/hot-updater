@@ -2500,6 +2500,61 @@ struct BundleFileStorageServiceTests {
             "cached target bytes must be verified/repaired before staging")
     }
 
+    /// The manifest's signature covers every hash in it, so a file is judged by
+    /// its bytes: matching bytes install whatever its own signature says, and
+    /// other bytes never do.
+    @Test(arguments: [true, false])
+    func aSignedManifestVouchesForAFileByItsHash(bytesMatch: Bool) throws {
+        let root = try makeWorkingDirectory()
+        defer { cleanupWorkingDirectory(root) }
+        let manifestURL = URL(string: "https://example.com/manifest.json")!
+        let fileURL = URL(string: "https://example.com/index.ios.bundle")!
+        let bytes = Data("signed ios bundle".utf8)
+        let served = bytesMatch ? bytes : Data("signed ios bundlf".utf8)
+        let downloads = MappingDownloadService(contents: [
+            manifestURL: Data(signedManifestFixture.utf8), fileURL: served,
+        ])
+        let service = makeStorageService(
+            documentsDirectory: root, downloadService: downloads,
+            builtInAssetResolver: MappingBuiltInAssetResolver(contents: [:]),
+            instance: try HotUpdaterInstanceEnvironment(
+                runtimeName: "signed", bundle: .main, channel: "production", publicKey: signedManifestPublicKey
+            )
+        )
+
+        let result = updateBundle(service, bundleId: "target", manifestURL: manifestURL,
+            manifestHash: "sig:" + signedManifestSignature,
+            assets: ["index.ios.bundle": ChangedAssetDescriptor(
+                fileUrl: fileURL, fileHash: try #require(sha256(bytes, in: root))
+            )])
+
+        let installed = root
+            .appendingPathComponent("hot-updater-instances/signed/bundle-store/target/index.ios.bundle")
+        #expect((result.failureError == nil) == bytesMatch)
+        #expect((try? Data(contentsOf: installed)) == (bytesMatch ? bytes : nil))
+    }
+
+    @Test
+    func aManifestWithAnotherSignatureInstallsNothing() throws {
+        let root = try makeWorkingDirectory()
+        defer { cleanupWorkingDirectory(root) }
+        let manifestURL = URL(string: "https://example.com/manifest.json")!
+        let changed = signedManifestFixture.replacingOccurrences(of: "\"byteSize\":17", with: "\"byteSize\":18")
+        let downloads = MappingDownloadService(contents: [manifestURL: Data(changed.utf8)])
+        let service = makeStorageService(
+            documentsDirectory: root, downloadService: downloads,
+            instance: try HotUpdaterInstanceEnvironment(
+                runtimeName: "signed", bundle: .main, channel: "production", publicKey: signedManifestPublicKey
+            )
+        )
+
+        let result = updateBundle(service, bundleId: "target", manifestURL: manifestURL,
+            manifestHash: "sig:" + signedManifestSignature, assets: [:])
+
+        #expect(result.failureError != nil)
+        #expect(downloads.requestedURLs == [manifestURL])
+    }
+
     @Test
     func progressCountsOnlyNetworkAssets() throws {
         let root = try makeWorkingDirectory()
@@ -5466,7 +5521,8 @@ private func makeStorageService(
     artifactEntry: ArtifactEntry = .reactNative,
     metadataWriter: @escaping (BundleMetadata, URL) -> Bool = { metadata, file in metadata.save(to: file) },
     now: @escaping () -> Date = Date.init,
-    backgroundExecution: BackgroundExecution = SystemBackgroundExecution()
+    backgroundExecution: BackgroundExecution = SystemBackgroundExecution(),
+    instance: HotUpdaterInstanceEnvironment = .main
 ) -> BundleFileStorageService {
     BundleFileStorageService(
         fileSystem: fileSystem ?? TestFileSystemService(
@@ -5475,6 +5531,7 @@ private func makeStorageService(
         downloadService: downloadService,
         preferences: preferences,
         isolationKey: testIsolationKey,
+        instance: instance,
         builtInBundleIdProvider: { builtInBundleId },
         artifactEntry: artifactEntry,
         embeddedURL: { $0.url(forResource: "main", withExtension: "jsbundle") },
@@ -6220,6 +6277,12 @@ private final class MappingBuiltInAssetResolver: BuiltInAssetResolver {
         }
     }
 }
+
+/// A manifest signed with a key made for this fixture. Its file's own
+/// signature is a valid one of that key, but of another file.
+private let signedManifestFixture = #"{"bundleId":"target","assets":{"index.ios.bundle":{"byteSize":17,"fileHash":"a60b0aae1653083ed67682e98a336b5a6d22d62aa7658638c9512a5c07cdce11","signature":"l2MDofDm/EDbcSHWtBzhowClSAMwmZnYvbgZgNiF1ZQydSAcv+9Q80Y9w504iY7vNMtWgb+yoWh9Ok+gSzHIonM9KYuSW0ild6tyR8MecS+9sHYUKcd2+SL7/hRTdJ9jT3RE198gaN5YrTUicLOn8YVoNHTQTtzcqlLijxy6R2UgyHXMl1nD9kWCL6K81NvjXQ/vDzII+zT1wn+c5GhmjMWPA5VpOW+F+avEEQroSlKr+YAkg63XrFp5QCMC/KY0F0/7dD/vyusAjgx76aIsrS+JAWDIFhxVsrTx2pSfDy3CC656PZuQPjYC5nfTL0tu9cWfAATb/8UV3OewA1uwSg=="}}}"#
+private let signedManifestSignature = "l3HArL0PhcffqYg7ZUbAYL+8+9ZHKa0MZZQqUWVLGCUMBqXLI1EJoTCdeVDD/QJOXEVNDzONFVu5ll/i5Y8XzhgGACiMq66/ZtNG4Q1+fKD4jCugrlg+5Z6+pTBKT7HAGBInruxwcgEAueBVfMfte6cACH1GcJv6fpj7/nZS31lM+LRagZjSHeCR0FyyH6z8TbcQGSZUzvDU2enbT0edc4QX8ebl/oMpr7Nrf4UYy0uXAtiFWSrFZQxgzPA3bERYRzyv6g4xzV7xit47JxB6DkYthAk7OUpnUiDpBbwOd/RjuL9LjrWSSrWNntWlQdg/TDXSmNN/LLPiZc3oQApfYQ=="
+private let signedManifestPublicKey = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmn+xemIrCgOEJvEjKfXmqU6qtlo1Xl8s5othJaB1fiTvBInYZI9S7BEmZUTH5BK/Jrw0qlfkhQJbwr84FQjxZOklGlXptSMjqSf9nWEkmW3E7Xca0IT0rFLWO0v0Vszosa3ZB3PLhjt+qyyYGEFahdimxkCX0+l7ccCqjhvvpH8u3Xjs8f1Wk0ssO9EOf01YVT5V/eY3uquktc//Ir3fNxxvRF19ya05sOnb3onhfQ2dd3/bpYxxeQ8PEsXnrZouiFlPp7s5f+XzunNJhiB9eeSkMjB51jdWWRuMViHwG3oKhfF+K8GFZoFI4BWIx7sU9Jy0HRcIt33sAyJof6tuWwIDAQAB\n-----END PUBLIC KEY-----"
 
 private func makeManifestData(
     bundleId: String,

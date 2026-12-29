@@ -53,7 +53,7 @@ enum FileUtilities {
               !candidate.contains("\0"),
               !candidate.contains("\\"),
               !candidate.hasPrefix("/"),
-              candidate.range(of: #"^[A-Za-z]:"#, options: .regularExpression) == nil
+              !startsWithDriveLetter(candidate)
         else {
             return nil
         }
@@ -68,6 +68,13 @@ enum FileUtilities {
         }
 
         return components.joined(separator: "/")
+    }
+
+    private static func startsWithDriveLetter(_ path: String) -> Bool {
+        let bytes = path.utf8
+        guard let first = bytes.first, bytes.dropFirst().first == UInt8(ascii: ":") else { return false }
+        return (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains(first)
+            || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(first)
     }
 
     static func fileURL(for relativePath: String, destinationRoot: String) throws -> URL {

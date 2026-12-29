@@ -445,6 +445,9 @@ class BundleFileStorageService: BundleStorageService {
     private static let nilUUID = "00000000-0000-0000-0000-000000000000"
     /// Files downloaded at once when the archive is not used.
     static let parallelFileDownloads = 16
+    /// How often staging local files reports progress. Each report crosses to
+    /// JavaScript, and one per file took longer than some of the files.
+    private static let localStagingProgressSteps = 20
     /// What one request costs beyond the first `parallelFileDownloads`, in
     /// bytes: each waits a round trip for a free slot, about 100 ms, which at
     /// 5 MB/s over 16 slots is the time of 32 KiB.
@@ -775,14 +778,22 @@ class BundleFileStorageService: BundleStorageService {
     /// or the built-in bundle. A failure that proves the file or its manifest
     /// entry bad (a hash, size, or signature that fails) is remembered; a
     /// local read failure is not.
+    ///
+    /// `hashVerified` is true when the step that wrote the file already matched
+    /// its bytes against the entry's hash.
     private func verifyStagedAsset(
         atPath path: String,
         asset: ParsedManifestAsset,
+        hashVerified: Bool = false,
         during phase: UpdatePhase,
         resource: UpdateFailureResource
     ) throws {
         do {
-            try verifyManifestAssetFile(atPath: path, asset: asset)
+            if hashVerified {
+                try verifyAssetByteSize(atPath: path, asset: asset)
+            } else {
+                try verifyAssetBytes(atPath: path, asset: asset)
+            }
         } catch {
             if case .signatureVerificationFailed(let cause)? = error as? BundleStorageError, cause.provesFileBad {
                 throw UpdateFailureError.rejectingArtifact(error, during: phase, resource: resource)
@@ -812,6 +823,8 @@ class BundleFileStorageService: BundleStorageService {
         try? fileSystem.removeItem(atPath: downloadedPath)
     }
 
+    /// Puts the patched file at `destinationPath`, its bytes matched against
+    /// `expectedHash`. False when there is no usable patch.
     private func applyPatchAssetIfPossible(
         assetPath: String,
         changedAsset: ChangedAssetDescriptor,
@@ -845,114 +858,48 @@ class BundleFileStorageService: BundleStorageService {
             } catch {
                 return false
             }
-            guard self.fileSystem.fileExists(atPath: sourcePath),
-                  HashUtils.verifyHash(
-                    fileURL: URL(fileURLWithPath: sourcePath),
-                    expectedHash: patch.baseFileHash
-                  )
-            else {
-                return false
-            }
         }
-
-        let patchPath = patchTempPath(
-            tempDirectory: tempDirectory,
-            assetPath: assetPath
-        )
-
         defer {
-            try? self.fileSystem.removeItem(atPath: patchPath)
             if currentBundleId == nil {
                 try? self.fileSystem.removeItem(atPath: sourcePath)
-            }
-            if self.fileSystem.fileExists(atPath: destinationPath),
-               !HashUtils.verifyHash(
-                fileURL: URL(fileURLWithPath: destinationPath),
-                expectedHash: expectedHash
-               ) {
-                try? self.fileSystem.removeItem(atPath: destinationPath)
             }
         }
 
         var updatedFiles = files
-        defer {
-            files = updatedFiles
+        defer { files = updatedFiles }
+        let onProgress: (DownloadProgress) -> Void = { progress in
+            self.updateDiffProgressFile(
+                files: &updatedFiles,
+                assetPath: assetPath,
+                status: "downloading",
+                progress: progress.progress,
+                downloadPath: self.patchDownloadPath(assetPath: assetPath),
+                downloadedBytes: progress.downloadedBytes,
+                totalBytes: progress.totalBytes
+            )
+            self.emitDiffProgress(
+                progressHandler: progressHandler,
+                phase: "downloading",
+                files: updatedFiles
+            )
         }
 
-        var patchProducedFile = false
-        defer {
-            if !patchProducedFile { installs.processed(path: assetPath, method: .bsdiff, outcome: .failed) }
-        }
-        switch self.downloadFileSynchronously(
-            from: patch.patchUrl,
-            to: patchPath,
-            transfer: (assetPath, .bsdiff),
-            progressHandler: { progress in
-                self.updateDiffProgressFile(
-                    files: &updatedFiles,
-                    assetPath: assetPath,
-                    status: "downloading",
-                    progress: progress.progress,
-                    downloadPath: self.patchDownloadPath(assetPath: assetPath),
-                    downloadedBytes: progress.downloadedBytes,
-                    totalBytes: progress.totalBytes
-                )
-                self.emitDiffProgress(
-                    progressHandler: progressHandler,
-                    phase: "downloading",
-                    files: updatedFiles
-                )
-            }
-        ) {
-        case .success(let patchFileURL):
-            guard HashUtils.verifyHash(
-                fileURL: patchFileURL,
-                expectedHash: patch.patchFileHash
-            ) else {
-                resetDiffProgressFile(
-                    files: &updatedFiles,
-                    assetPath: assetPath,
-                    progressHandler: progressHandler
-                )
-                return false
-            }
-
-            let applied = hotUpdaterApplyBsdiffPatch(
-                patchPath: patchPath,
-                basePath: sourcePath,
-                outputPath: destinationPath
-            )
-            guard applied else {
-                resetDiffProgressFile(
-                    files: &updatedFiles,
-                    assetPath: assetPath,
-                    progressHandler: progressHandler
-                )
-                return false
-            }
-
-            guard HashUtils.verifyHash(
-                fileURL: URL(fileURLWithPath: destinationPath),
-                expectedHash: expectedHash
-            ) else {
-                resetDiffProgressFile(
-                    files: &updatedFiles,
-                    assetPath: assetPath,
-                    progressHandler: progressHandler
-                )
-                return false
-            }
-
-            os_log(
-                "HotUpdaterBsdiffPatchApplied asset=%{public}@ baseBundleId=%{public}@",
-                log: bundleStorageLog,
-                type: .default,
-                assetPath,
-                patch.baseBundleId
-            )
-            patchProducedFile = true
+        let result = producePatchedFile(
+            assetPath: assetPath,
+            patch: patch,
+            sourcePath: sourcePath,
+            sourceVerified: currentBundleId == nil,
+            patchPath: patchTempPath(tempDirectory: tempDirectory, assetPath: assetPath),
+            outputPath: destinationPath,
+            expectedHash: expectedHash,
+            progressHandler: onProgress
+        )
+        switch result {
+        case .applied:
             return true
-        case .failure:
+        case .baseMismatch:
+            return false
+        case .failed:
             resetDiffProgressFile(
                 files: &updatedFiles,
                 assetPath: assetPath,
@@ -962,17 +909,81 @@ class BundleFileStorageService: BundleStorageService {
         }
     }
 
-    private func verifyManifestAssetFile(
+    enum PatchResult {
+        case applied
+        /// The running file is not the patch's base, so nothing was requested.
+        case baseMismatch
+        case failed
+    }
+
+    /// Downloads `patch` and applies it to `sourcePath`. When it returns
+    /// `.applied`, the bytes at `outputPath` match `expectedHash`; otherwise
+    /// nothing is there.
+    private func producePatchedFile(
+        assetPath: String,
+        patch: BsdiffPatchDescriptor,
+        sourcePath: String,
+        sourceVerified: Bool,
+        patchPath: String,
+        outputPath: String,
+        expectedHash: String,
+        progressHandler: @escaping (DownloadProgress) -> Void
+    ) -> PatchResult {
+        guard sourceVerified || (
+            fileSystem.fileExists(atPath: sourcePath) &&
+                HashUtils.verifyHash(fileURL: URL(fileURLWithPath: sourcePath), expectedHash: patch.baseFileHash)
+        ) else {
+            return .baseMismatch
+        }
+
+        var applied = false
+        defer {
+            try? fileSystem.removeItem(atPath: patchPath)
+            if !applied {
+                if fileSystem.fileExists(atPath: outputPath) {
+                    try? fileSystem.removeItem(atPath: outputPath)
+                }
+                installs.processed(path: assetPath, method: .bsdiff, outcome: .failed)
+            }
+        }
+        guard case .success(let patchFileURL) = downloadFileSynchronously(
+            from: patch.patchUrl,
+            to: patchPath,
+            transfer: (assetPath, .bsdiff),
+            progressHandler: progressHandler
+        ), HashUtils.verifyHash(
+            fileURL: patchFileURL,
+            expectedHash: patch.patchFileHash
+        ), hotUpdaterApplyBsdiffPatch(
+            patchPath: patchPath,
+            basePath: sourcePath,
+            outputPath: outputPath
+        ), HashUtils.verifyHash(
+            fileURL: URL(fileURLWithPath: outputPath),
+            expectedHash: expectedHash
+        ) else {
+            return .failed
+        }
+
+        os_log(
+            "HotUpdaterBsdiffPatchApplied asset=%{public}@ baseBundleId=%{public}@",
+            log: bundleStorageLog,
+            type: .default,
+            assetPath,
+            patch.baseBundleId
+        )
+        applied = true
+        return .applied
+    }
+
+    /// Checks a file against a manifest entry of a verified manifest. The
+    /// manifest's own signature covers every hash in it, so a file whose bytes
+    /// match is as trusted as one whose separate signature was checked.
+    private func verifyAssetBytes(
         atPath path: String,
         asset: ParsedManifestAsset
     ) throws {
-        if let expectedByteSize = asset.byteSize {
-            let attributes = try fileSystem.attributesOfItem(atPath: path)
-            guard let size = attributes[.size] as? NSNumber,
-                  size.int64Value == expectedByteSize else {
-                throw BundleStorageError.signatureVerificationFailed(.fileHashMismatch)
-            }
-        }
+        try verifyAssetByteSize(atPath: path, asset: asset)
 
         guard let actualHash = HashUtils.calculateSHA256(fileURL: URL(fileURLWithPath: path)) else {
             throw BundleStorageError.signatureVerificationFailed(.fileReadFailed)
@@ -981,6 +992,37 @@ class BundleFileStorageService: BundleStorageService {
         guard actualHash.caseInsensitiveCompare(asset.fileHash) == .orderedSame else {
             throw BundleStorageError.signatureVerificationFailed(.fileHashMismatch)
         }
+    }
+
+    private func verifyAssetByteSize(atPath path: String, asset: ParsedManifestAsset) throws {
+        guard let expectedByteSize = asset.byteSize else { return }
+        if let size = fileSystem.regularFileSize(atPath: path) {
+            guard size == expectedByteSize else {
+                throw BundleStorageError.signatureVerificationFailed(.fileHashMismatch)
+            }
+            return
+        }
+        let attributes = try fileSystem.attributesOfItem(atPath: path)
+        guard let size = attributes[.size] as? NSNumber,
+              size.int64Value == expectedByteSize else {
+            throw BundleStorageError.signatureVerificationFailed(.fileHashMismatch)
+        }
+    }
+
+    /// Whether `path` is a regular file that can hold the entry's bytes, told
+    /// without reading it: a changed file is rarely the size of its target.
+    private func canHold(_ asset: ParsedManifestAsset, atPath path: String) -> Bool {
+        guard let size = fileSystem.regularFileSize(atPath: path) else { return false }
+        return asset.byteSize == nil || asset.byteSize == size
+    }
+
+    /// Checks a file against an entry of a manifest read back from disk, whose
+    /// own signature was not checked, so the entry's signature is.
+    private func verifyManifestAssetFile(
+        atPath path: String,
+        asset: ParsedManifestAsset
+    ) throws {
+        try verifyAssetBytes(atPath: path, asset: asset)
 
         let publicKey = instance.publicKey()
         guard SignatureVerifier.isSigningEnabled(publicKey: publicKey) else {
@@ -2838,10 +2880,12 @@ class BundleFileStorageService: BundleStorageService {
         )
         if patched {
             // The patch produced these bytes, so a mismatch is a patch failure.
-            // They already match the manifest's hash, so a size or signature
-            // that still fails is the manifest's own.
+            // They already match the manifest's hash, so a size that still
+            // fails is the manifest's own.
             do {
-                try verifyStagedAsset(atPath: destinationPath, asset: expectedAsset, during: .patch, resource: .patch)
+                try verifyStagedAsset(
+                    atPath: destinationPath, asset: expectedAsset, hashVerified: true, during: .patch, resource: .patch
+                )
                 installs.processed(path: assetPath, method: .bsdiff, outcome: .applied)
             } catch {
                 installs.processed(path: assetPath, method: .bsdiff, outcome: .failed)
@@ -3121,7 +3165,7 @@ class BundleFileStorageService: BundleStorageService {
                     for: path,
                     destinationRoot: extractedDirectory
                 ).path
-                try verifyManifestAssetFile(atPath: extractedPath, asset: asset)
+                try verifyAssetBytes(atPath: extractedPath, asset: asset)
             }
         }
 
@@ -3271,6 +3315,102 @@ class BundleFileStorageService: BundleStorageService {
         return updatedMetadata
     }
 
+    /// Stages every target file the device already has and returns the rest.
+    private func stageLocalFiles(
+        assets: [String: ParsedManifestAsset],
+        destinations: [String: String],
+        localDirectories: [String],
+        progressHandler: @escaping (UpdateProgressPayload) -> Void
+    ) throws -> Set<String> {
+        let sortedAssets = assets.sorted { $0.key < $1.key }
+        for directory in Set(destinations.values.map { ($0 as NSString).deletingLastPathComponent }) {
+            guard fileSystem.createDirectory(atPath: directory) else {
+                throw BundleStorageError.directoryCreationFailed
+            }
+        }
+
+        let lock = NSLock()
+        var missing = Set<String>()
+        var completed = 0
+        var stageError: Error?
+        let reportEvery = max(1, sortedAssets.count / Self.localStagingProgressSteps)
+        // Local preparation has its own progress interval, with no download files.
+        let report = { (completed: Int) in
+            progressHandler(UpdateProgressPayload(
+                progress: 0.15 + 0.05 * Double(completed) / Double(max(1, sortedAssets.count)),
+                artifactType: "diff",
+                details: .init(totalFilesCount: 0, completedFilesCount: 0)
+            ))
+        }
+        if !sortedAssets.isEmpty { report(0) }
+        try builtInAssetResolver.batch {
+            ParallelFiles.forEach(count: sortedAssets.count) { index in
+                let (path, asset) = sortedAssets[index]
+                do {
+                    let staged = try stageLocalFile(
+                        path: path,
+                        asset: asset,
+                        destination: destinations[path]!,
+                        localDirectories: localDirectories
+                    )
+                    lock.lock()
+                    defer { lock.unlock() }
+                    if !staged { missing.insert(path) }
+                    completed += 1
+                    if stageError == nil, completed < sortedAssets.count, completed % reportEvery == 0 {
+                        report(completed)
+                    }
+                    return true
+                } catch {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    let rejects = (error as? UpdateFailureError)?.rejectsArtifact == true
+                    let keptRejects = (stageError as? UpdateFailureError)?.rejectsArtifact == true
+                    if stageError == nil || (rejects && !keptRejects) { stageError = error }
+                    return false
+                }
+            }
+        }
+        if let stageError { throw stageError }
+        return missing
+    }
+
+    private func stageLocalFile(
+        path: String,
+        asset: ParsedManifestAsset,
+        destination: String,
+        localDirectories: [String]
+    ) throws -> Bool {
+        if canHold(asset, atPath: destination),
+           (try? verifyAssetBytes(atPath: destination, asset: asset)) != nil {
+            return true
+        }
+        if fileSystem.fileExists(atPath: destination) { try fileSystem.removeItem(atPath: destination) }
+
+        // The cached target is only a candidate, just like the active OTA.
+        for directory in localDirectories {
+            let source = (directory as NSString).appendingPathComponent(path)
+            guard canHold(asset, atPath: source) else { continue }
+            do {
+                // Only the copy is read: it is what the bundle will run.
+                try fileSystem.copyItem(atPath: source, toPath: destination)
+                try verifyAssetBytes(atPath: destination, asset: asset)
+                return true
+            } catch {
+                try? fileSystem.removeItem(atPath: destination)
+            }
+        }
+        if builtInAssetResolver.copyIfMatches(assetPath: path, expectedHash: asset.fileHash, destination: destination) {
+            // The copy matches the manifest's hash, so a size that still
+            // fails is the manifest's own.
+            try verifyStagedAsset(
+                atPath: destination, asset: asset, hashVerified: true, during: .verification, resource: .file
+            )
+            return true
+        }
+        return false
+    }
+
     private func updateBundleFromManifest(
         bundleId: String,
         manifestUrl: URL,
@@ -3398,9 +3538,11 @@ class BundleFileStorageService: BundleStorageService {
                     throw BundleStorageError.invalidBundle
                 }
             }
+            var destinations: [String: String] = [:]
+            destinations.reserveCapacity(targetManifest.assets.count)
             for (path, asset) in targetManifest.assets {
-                guard FileUtilities.normalizedRelativePath(from: path) == path,
-                      path != "manifest.json" else {
+                // parseBundleManifest admits only normalized relative paths.
+                guard path != "manifest.json" else {
                     throw UpdateFailureError.rejectingArtifact(
                         BundleStorageError.invalidBundle,
                         during: .manifest,
@@ -3414,7 +3556,7 @@ class BundleFileStorageService: BundleStorageService {
                         throw BundleStorageError.invalidBundle
                     }
                 }
-                _ = try FileUtilities.fileURL(for: path, destinationRoot: tmpDir)
+                destinations[path] = try FileUtilities.fileURL(for: path, destinationRoot: tmpDir).path
             }
             // In v2, the manifest names every file; URLs come once the install
             // knows which files it downloads.
@@ -3435,52 +3577,14 @@ class BundleFileStorageService: BundleStorageService {
                 throw BundleStorageError.directoryCreationFailed
             }
             try pruneStagingDirectory(tmpDir, assets: Set(targetManifest.assets.keys))
-            let sortedAssets = targetManifest.assets.sorted { $0.key < $1.key }
             let localDirectories = [currentBundleDir, realDir].compactMap { $0 }.filter { fileSystem.fileExists(atPath: $0) }
-            var downloads: [String: ChangedAssetDescriptor] = [:]
-            for (index, asset) in sortedAssets.enumerated() {
-                // Local preparation has its own progress interval, with no download files.
-                progressHandler(UpdateProgressPayload(
-                    progress: 0.15 + 0.05 * Double(index) / Double(max(1, sortedAssets.count)),
-                    artifactType: "diff",
-                    details: .init(totalFilesCount: 0, completedFilesCount: 0)
-                ))
-                let assetPath = asset.key
-                let expectedAsset = asset.value
-                let destinationPath = try FileUtilities.fileURL(for: assetPath, destinationRoot: tmpDir).path
-                guard self.fileSystem.createDirectory(atPath: (destinationPath as NSString).deletingLastPathComponent) else {
-                    throw BundleStorageError.directoryCreationFailed
-                }
-                if (try? fileSystem.attributesOfItem(atPath: destinationPath)[.type] as? FileAttributeType) == .typeRegular,
-                   (try? verifyManifestAssetFile(atPath: destinationPath, asset: expectedAsset)) != nil {
-                    continue
-                }
-                if fileSystem.fileExists(atPath: destinationPath) { try self.fileSystem.removeItem(atPath: destinationPath) }
-
-                var reused = false
-                // The cached target is only a candidate, just like the active OTA.
-                for directory in localDirectories {
-                    guard let sourcePath = try? FileUtilities.fileURL(for: assetPath, destinationRoot: directory).path,
-                          (try? fileSystem.attributesOfItem(atPath: sourcePath)[.type] as? FileAttributeType) == .typeRegular,
-                          (try? verifyManifestAssetFile(atPath: sourcePath, asset: expectedAsset)) != nil else { continue }
-                    do {
-                        try self.fileSystem.copyItem(atPath: sourcePath, toPath: destinationPath)
-                        try verifyManifestAssetFile(atPath: destinationPath, asset: expectedAsset)
-                        reused = true
-                        break
-                    } catch {
-                        try? self.fileSystem.removeItem(atPath: destinationPath)
-                    }
-                }
-                if reused { continue }
-                if builtInAssetResolver.copyIfMatches(assetPath: assetPath, expectedHash: expectedAsset.fileHash, destination: destinationPath) {
-                    // The copy matches the manifest's hash, so a size or
-                    // signature that still fails is the manifest's own.
-                    try verifyStagedAsset(atPath: destinationPath, asset: expectedAsset, during: .verification, resource: .file)
-                    continue
-                }
-                downloads[assetPath] = plannedAssets[assetPath]
-            }
+            let missing = try stageLocalFiles(
+                assets: targetManifest.assets,
+                destinations: destinations,
+                localDirectories: localDirectories,
+                progressHandler: progressHandler
+            )
+            var downloads = plannedAssets.filter { missing.contains($0.key) }
 
             var archiveInstalled = false
             var patchedFiles = false
@@ -3542,7 +3646,7 @@ class BundleFileStorageService: BundleStorageService {
                     let assetPath = progressFile.path
                     let expectedAsset = targetManifest.assets[assetPath]!
                     let descriptor = downloads[assetPath]!
-                    let destinationPath = try FileUtilities.fileURL(for: assetPath, destinationRoot: tmpDir).path
+                    let destinationPath = destinations[assetPath]!
                     // Separate temp namespaces also avoid collisions between flattened asset paths.
                     let workerTemp = (tempDirectory as NSString).appendingPathComponent(String(progressFile.order))
                     workers.addOperation {
