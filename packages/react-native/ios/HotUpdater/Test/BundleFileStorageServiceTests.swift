@@ -2404,6 +2404,33 @@ struct BundleFileStorageServiceTests {
         #expect(HashUtils.verifyHash(fileURL: outputURL, expectedHash: baseHash) == false)
     }
 
+    /// The fixture's bzip2 stream has seven blocks, which decode in parallel.
+    @Test
+    func appliesBsdiffPatchOfManyBlocks() throws {
+        let workingDirectory = try makeWorkingDirectory()
+        defer { cleanupWorkingDirectory(workingDirectory) }
+        let count = 300_000
+        let baseURL = workingDirectory.appendingPathComponent("base.bundle")
+        let patchURL = workingDirectory.appendingPathComponent("patch.bsdiff")
+        let outputURL = workingDirectory.appendingPathComponent("output.bundle")
+        // The patch copies `count` digits, skips 5 bytes of the base, and adds to the rest.
+        try Data((0..<(count + 5)).map { UInt8($0 % 11) }).write(to: baseURL)
+        var patch = try #require(Data(base64Encoded: manyBlockBsdiffPatchFixtureBase64))
+        try patch.write(to: patchURL)
+        var expected = Data((0..<count).map { UInt8(48 + $0 % 10) })
+        expected.append(contentsOf: (0..<count).map { UInt8($0 % 7 + ($0 + 5) % 11) })
+
+        #expect(hotUpdaterApplyBsdiffPatch(patchPath: patchURL.path, basePath: baseURL.path, outputPath: outputURL.path))
+        #expect(try Data(contentsOf: outputURL) == expected)
+
+        // One flipped bit in a middle block fails the whole patch and leaves nothing.
+        try FileManager.default.removeItem(at: outputURL)
+        patch[patch.count / 2] ^= 0x10
+        try patch.write(to: patchURL)
+        #expect(!hotUpdaterApplyBsdiffPatch(patchPath: patchURL.path, basePath: baseURL.path, outputPath: outputURL.path))
+        #expect(!FileManager.default.fileExists(atPath: outputURL.path))
+    }
+
     @Test
     func rejectsInvalidBsdiffPatchThroughSwiftPackageBridge() throws {
         let workingDirectory = try makeWorkingDirectory()
@@ -5382,6 +5409,8 @@ private func stageMainAndWidget(
     }
     return (directories[0], directories[1])
 }
+private let manyBlockBsdiffPatchFixtureBase64 =
+    "RU5EU0xFWS9CU0RJRkY0M8AnCQAAAAAAQlpoMTFBWSZTWQboghwAAAFIIW4Af+AIAEAAIACFBSqjGowTagUqowABprjSnnrbwoKj59lBUYKCo3KCo4KCo5KCo6KCo6KCo7KCo8KCozn+YoKyTKaysmZuHAB1KhAA/8BAAOCAGAUqhhM4qCo8VBUeqgqPqoKjCoKjKoKjSoKjaoKj9UFRxUFR0xQVkmU1kH9vDpAE4cCAB/4CAAcEAMApVDCZxUFR4qCo9VBUfKgqMVQVGVQVGlQVG1QVH6oKjioKjpigrJMprPwOHFOAYZb0EL+ACAA/8AQAIAAQADgphNNAaYgmqlGm1DQHqNsW8CCYxnlAgmwEE6AQTWQIJkCCdQIJvo7nB4NvJ6q91fKvtWqv3H8xQVkmU1lKRekZADfKwAB/ACAAUIYATVQNMJQJolAmyUCcJQJ0lAniUCYSgT5igrJMprKUi9IyAG+VgAD+AEAAoQwAmqgaYSgTRKBNkoE4SgTpKBPEoEwlAnzFBWSZTWR/cSjsAABPAAH8AIAAxDABSoGmE0TZOE6TxMJ8XckU4UJCBiJEJA=="
 private let bsdiffPatchFixtureBase64 =
     "RU5EU0xFWS9CU0RJRkY0Mx8AAAAAAAAAQlpoOTFBWSZTWb12MIEAAAB5gEQYAADQYQAIPsXOACAAIo0A0NAaNCgAGgZMgHAtYscVxxRtTt4nmaj70g4gQSF5+T4u5IpwoSF67GEC"
 
