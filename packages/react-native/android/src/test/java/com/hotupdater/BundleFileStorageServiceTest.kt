@@ -3511,6 +3511,38 @@ class BundleFileStorageServiceTest {
             assertEquals(PATCHED_CONTENT, File(bundleStoreDir(patchUpdate.root), "target/index.android.bundle").readText())
         }
 
+    /**
+     * The manifest is finished only once the patch was asked for, so an
+     * install whose patch waits for the manifest reports no overlap.
+     */
+    @Test
+    fun `the patch downloads while the manifest does`() =
+        runBlocking {
+            val patchUpdate = PatchUpdate(temporaryFolder.newFolder("early-patch"))
+            var overlapped = false
+
+            val result = patchUpdate.run(servedPatch = patchUpdate.patchBytes) { HoldingDownloadService(it) { overlapped = true } }
+
+            assertEquals(UpdateBundleResult(BundleDelivery.PATCH, patchFallback = false), result.getOrThrow())
+            assertTrue(overlapped)
+            assertEquals(PATCHED_CONTENT, File(bundleStoreDir(patchUpdate.root), "target/index.android.bundle").readText())
+        }
+
+    /** What started early is worth nothing without the manifest. */
+    @Test
+    fun `a manifest that fails leaves nothing of the early work`() =
+        runBlocking {
+            val patchUpdate = PatchUpdate(temporaryFolder.newFolder("failed-manifest"))
+
+            val result =
+                patchUpdate.run(servedPatch = patchUpdate.patchBytes, manifestFileHash = "0".repeat(64)) { HoldingDownloadService(it) {} }
+
+            assertTrue(result.isFailure)
+            val left = patchUpdate.root.walkTopDown().map { it.name }.filter { it.startsWith("early-") || it.startsWith("target") }
+            assertEquals(emptyList<String>(), left.toList())
+            assertEquals(BASE_CONTENT, File(bundleStoreDir(patchUpdate.root), "base-bundle/index.android.bundle").readText())
+        }
+
     @Test
     fun `a patch that cannot produce its file falls back to the file`() =
         runBlocking {
@@ -3792,6 +3824,8 @@ class BundleFileStorageServiceTest {
         suspend fun run(
             servedPatch: ByteArray?,
             patchBaseBundleId: String = "base-bundle",
+            manifestFileHash: String? = null,
+            wrap: (DownloadService) -> DownloadService = { it },
         ): Result<UpdateBundleResult> {
             val targetHash = sha256(root, PATCHED_CONTENT)
             val manifest = manifestJson("target", mapOf("index.android.bundle" to targetHash))
@@ -3808,7 +3842,7 @@ class BundleFileStorageServiceTest {
                 createService(
                     root,
                     preferences = preferences,
-                    downloadService = downloads,
+                    downloadService = wrap(downloads),
                     builtInAssetResolver = MappingBuiltInAssetResolver(emptyMap()),
                 )
             val descriptor =
@@ -3825,7 +3859,7 @@ class BundleFileStorageServiceTest {
                         ),
                 )
             return runCatching {
-                service.updateBundle("target", MANIFEST_URL, sha256(root, manifest), mapOf("index.android.bundle" to descriptor)) {}
+                service.updateBundle("target", MANIFEST_URL, manifestFileHash ?: sha256(root, manifest), mapOf("index.android.bundle" to descriptor)) {}
             }
         }
     }
@@ -4921,6 +4955,28 @@ class BundleFileStorageServiceTest {
             fileSizeCallback?.invoke(bytes.size.toLong())
             progressCallback(DownloadProgress(1.0, bytes.size.toLong(), bytes.size.toLong()))
             return DownloadResult.Success(destination)
+        }
+    }
+
+    /** Finishes the manifest only after the patch was asked for, or after two seconds. */
+    private class HoldingDownloadService(
+        private val downloads: DownloadService,
+        private val onOverlap: () -> Unit,
+    ) : DownloadService {
+        private val patchAsked = CountDownLatch(1)
+
+        override suspend fun downloadFile(
+            fileUrl: URL,
+            destination: File,
+            fileSizeCallback: ((Long) -> Unit)?,
+            progressCallback: (DownloadProgress) -> Unit,
+        ): DownloadResult {
+            if (fileUrl.toString() == PATCH_URL) patchAsked.countDown()
+            if (fileUrl.toString() == MANIFEST_URL) {
+                progressCallback(DownloadProgress(0.1, 1, 10))
+                if (patchAsked.await(2, TimeUnit.SECONDS)) onOverlap()
+            }
+            return downloads.downloadFile(fileUrl, destination, fileSizeCallback, progressCallback)
         }
     }
 
