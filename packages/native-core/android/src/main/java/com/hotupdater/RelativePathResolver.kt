@@ -8,7 +8,7 @@ internal object RelativePathResolver {
             return null
         }
 
-        if (File(path).isAbsolute || Regex("^[A-Za-z]:").containsMatchIn(path)) {
+        if (File(path).isAbsolute || startsWithDriveLetter(path)) {
             return null
         }
 
@@ -19,6 +19,32 @@ internal object RelativePathResolver {
         }
 
         return components.joinToString("/")
+    }
+
+    private fun startsWithDriveLetter(path: String): Boolean =
+        path.length >= 2 && path[1] == ':' && (path[0] in 'A'..'Z' || path[0] in 'a'..'z')
+
+    /**
+     * [resolveInside] for many paths under one [root], leaving out the paths
+     * that are not inside it. Directories are resolved once, not per file.
+     */
+    fun resolveAllInside(
+        root: File,
+        relativePaths: Collection<String>,
+    ): Map<String, File> {
+        val directories = mutableMapOf<String, File?>()
+        val resolved = HashMap<String, File>(relativePaths.size * 2)
+        for (path in relativePaths) {
+            if (normalizeRelativePath(path) != path) continue
+            val name = path.substringAfterLast('/')
+            val directory =
+                directories.getOrPut(path.substringBeforeLast('/', "")) {
+                    val parent = path.substringBeforeLast('/', "")
+                    if (parent.isEmpty()) root else resolveInside(root, parent)
+                } ?: continue
+            resolved[path] = File(directory, name)
+        }
+        return resolved
     }
 
     fun resolveInside(

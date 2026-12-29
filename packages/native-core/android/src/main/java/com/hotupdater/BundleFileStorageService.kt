@@ -6,6 +6,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -16,6 +18,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -315,6 +319,15 @@ class BundleFileStorageService(
 
         /** Files downloaded at once when the archive is not used. */
         private const val PARALLEL_FILE_DOWNLOADS = 16
+
+        /** Local files staged at once. */
+        private const val PARALLEL_FILE_OPERATIONS = 4
+
+        /**
+         * How often staging local files reports progress. Each report crosses
+         * to JavaScript, and one per file took longer than some of the files.
+         */
+        private const val LOCAL_STAGING_PROGRESS_STEPS = 20
 
         /**
          * What one request costs beyond the first [PARALLEL_FILE_DOWNLOADS], in
@@ -646,6 +659,7 @@ class BundleFileStorageService(
         }
 
         val patchFile = patchTempFile(tempDir, assetPath)
+        var outputMatches = false
 
         installAttempt?.begin(assetPath, "bsdiff")
         val patched =
@@ -685,14 +699,14 @@ class BundleFileStorageService(
                             withContext(Dispatchers.IO) {
                                 BsdiffPatch.apply(sourceFile, patchDownloadResult.file, targetFile)
                             }
-                            HashUtils.verifyHash(targetFile, expectedHash).also { matches ->
-                                if (matches) {
-                                    Log.d(
-                                        TAG,
-                                        "HotUpdaterBsdiffPatchApplied asset=$assetPath baseBundleId=${patch.baseBundleId}",
-                                    )
-                                }
+                            outputMatches = HashUtils.verifyHash(targetFile, expectedHash)
+                            if (outputMatches) {
+                                Log.d(
+                                    TAG,
+                                    "HotUpdaterBsdiffPatchApplied asset=$assetPath baseBundleId=${patch.baseBundleId}",
+                                )
                             }
+                            outputMatches
                         }
                     }
                 }
@@ -703,9 +717,7 @@ class BundleFileStorageService(
             } finally {
                 patchFile.delete()
                 builtInBaseFile?.delete()
-                if (!targetFile.exists() || !HashUtils.verifyHash(targetFile, expectedHash)) {
-                    targetFile.delete()
-                }
+                if (!outputMatches) targetFile.delete()
             }
         if (!patched) {
             installAttempt?.settle(assetPath, "bsdiff", false)
@@ -877,14 +889,9 @@ class BundleFileStorageService(
                 return null
             }
 
-            val resolvedAssets =
-                manifest.assets.keys.associateWith { assetPath ->
-                    RelativePathResolver
-                        .resolveInside(bundleDir, assetPath)
-                        ?.takeIf { it.isFile }
-                        ?: return null
-                }
-            return manifest.entryFile?.let(resolvedAssets::get)
+            val files = RelativePathResolver.resolveAllInside(bundleDir, manifest.assets.keys)
+            if (manifest.assets.keys.any { files[it]?.isFile != true }) return null
+            return manifest.entryFile?.let(files::get)
         }
 
         return null
@@ -908,7 +915,7 @@ class BundleFileStorageService(
             val file = RelativePathResolver.resolveInside(bundleDir, assetPath)
             file?.isFile == true &&
                 (
-                    runCatching { verifyManifestAssetFileOrThrow(file, asset) }.isSuccess ||
+                    runCatching { verifyManifestAssetFile(file, asset) }.isSuccess ||
                         isBuiltInEquivalent(assetPath, file, asset)
                 )
         }
@@ -1223,25 +1230,15 @@ class BundleFileStorageService(
         return bundleDir.takeIf { it.exists() }
     }
 
-    private fun copyBundleFile(
-        source: File,
-        destination: File,
-    ) {
-        destination.parentFile?.mkdirs()
-        source.copyTo(destination, overwrite = true)
-    }
-
+    /**
+     * Checks a file against an entry of a manifest read back from disk, whose
+     * own signature was not checked, so the entry's signature is.
+     */
     private fun verifyManifestAssetFile(
         file: File,
         asset: ParsedManifestAsset,
     ) {
-        val actualHash =
-            HashUtils.calculateSHA256(file)
-                ?: throw SignatureVerificationException.FileReadFailed()
-
-        if (!actualHash.equals(asset.fileHash, ignoreCase = true)) {
-            throw SignatureVerificationException.FileHashMismatch()
-        }
+        verifyAssetBytes(file, asset)
 
         val publicKey = publicKeyProvider() ?: return
 
@@ -1253,17 +1250,42 @@ class BundleFileStorageService(
     }
 
     /**
+     * Checks a file against an entry of a verified manifest. The manifest's
+     * own signature covers every hash in it, so a file whose bytes match is as
+     * trusted as one whose separate signature was checked.
+     */
+    private fun verifyAssetBytes(
+        file: File,
+        asset: ParsedManifestAsset,
+    ) {
+        if (!HashUtils.calculateSHA256(file).equals(asset.fileHash, ignoreCase = true)) {
+            throw SignatureVerificationException.FileHashMismatch()
+        }
+    }
+
+    /**
+     * Whether [file] can hold the entry's bytes, told without reading it: a
+     * changed file is rarely the size of its target.
+     */
+    private fun canHold(
+        asset: ParsedManifestAsset,
+        file: File,
+    ): Boolean = file.isFile && (asset.byteSize == null || asset.byteSize == file.length())
+
+    /**
+     * [verifyAssetBytes] with its failure classified for JS.
+     *
      * @param hashMismatch how a hash mismatch is reported: a downloaded file
      * that does not match is a hash mismatch, while a patched or extracted file
      * that does not match is a patch or extract failure.
      */
-    private fun verifyManifestAssetFileOrThrow(
+    private fun verifyAssetBytesOrThrow(
         file: File,
         asset: ParsedManifestAsset,
         hashMismatch: UpdateFailure = UpdateFailure.download(UpdateFailureReason.HASH_MISMATCH),
     ) {
         try {
-            verifyManifestAssetFile(file, asset)
+            verifyAssetBytes(file, asset)
         } catch (e: SignatureVerificationException) {
             throw HotUpdaterException.signatureVerificationFailed(
                 e,
@@ -1277,9 +1299,8 @@ class BundleFileStorageService(
     }
 
     /**
-     * [verifyManifestAssetFileOrThrow] for a staged file whose bytes came from
-     * the download, a patch, or the built-in bundle. A failure that proves the
-     * file or its manifest entry bad (a hash or signature that fails) is
+     * [verifyAssetBytesOrThrow] for a staged file whose bytes came from the
+     * download. A failure that proves the file bad (a hash that fails) is
      * remembered; a local read failure is not.
      */
     private fun verifyStagedAssetOrThrow(
@@ -1288,7 +1309,7 @@ class BundleFileStorageService(
         hashMismatch: UpdateFailure = UpdateFailure.download(UpdateFailureReason.HASH_MISMATCH),
     ) {
         try {
-            verifyManifestAssetFileOrThrow(file, asset, hashMismatch)
+            verifyAssetBytesOrThrow(file, asset, hashMismatch)
         } catch (e: HotUpdaterException) {
             val cause = e.cause
             throw if (cause is SignatureVerificationException && cause.provesFileBad) e.rejectingArtifact() else e
@@ -2415,13 +2436,7 @@ class BundleFileStorageService(
                 progressCallback = progressCallback,
             )
         if (patchOutcome == PatchOutcome.APPLIED) {
-            // The patched bytes already match the manifest's hash, so a
-            // signature that still fails is the manifest's own.
-            verifyStagedAssetOrThrow(
-                targetFile,
-                expectedAsset,
-                hashMismatch = PATCH_FAILURE,
-            )
+            // The patched bytes already match the manifest's hash.
             installAttempt?.settle(assetPath, "bsdiff", true)
             updateDiffProgressFile(
                 files = diffFiles,
@@ -2729,7 +2744,7 @@ class BundleFileStorageService(
                 val extractedFile =
                     RelativePathResolver.resolveInside(extractedDir, assetPath)
                         ?: throw IllegalStateException("Archive output path is invalid")
-                verifyManifestAssetFileOrThrow(
+                verifyAssetBytesOrThrow(
                     extractedFile,
                     expectedAsset,
                     hashMismatch = UpdateFailure.install(UpdateFailureReason.EXTRACT),
@@ -2774,6 +2789,98 @@ class BundleFileStorageService(
             archiveScratch.deleteRecursively()
             extractedDir.deleteRecursively()
             if (tmpDir.exists()) localBackupDir.deleteRecursively()
+        }
+    }
+
+    /** Stages every target file the device already has and returns the rest. */
+    private suspend fun stageLocalFiles(
+        assets: Map<String, ParsedManifestAsset>,
+        stagingDirectory: File,
+        localDirectories: List<File>,
+        progressCallback: (UpdateProgressPayload) -> Unit,
+    ): Set<String> {
+        val entries = assets.entries.sortedBy { it.key }
+        val stagingFiles = RelativePathResolver.resolveAllInside(stagingDirectory, assets.keys)
+        val sources = localDirectories.map { RelativePathResolver.resolveAllInside(it, assets.keys) }
+        stagingFiles.values.mapNotNullTo(mutableSetOf()) { it.parentFile }.forEach { it.mkdirs() }
+
+        val missing = ConcurrentHashMap.newKeySet<String>()
+        val progressLock = Any()
+        var completed = 0
+        val reportEvery = (entries.size / LOCAL_STAGING_PROGRESS_STEPS).coerceAtLeast(1)
+
+        // Local preparation has its own progress interval, with no download files.
+        fun report() =
+            progressCallback(
+                UpdateProgressPayload(
+                    progress = 0.15 + 0.05 * completed / entries.size.coerceAtLeast(1),
+                    artifactType = "diff",
+                    details = DiffProgressDetails(totalFilesCount = 0, completedFilesCount = 0),
+                ),
+            )
+        if (entries.isNotEmpty()) report()
+        builtInAssetResolver.openBatch().use {
+            forEachFileInParallel(entries) { (path, asset) ->
+                val target = stagingFiles[path] ?: throw HotUpdaterException.invalidBundle()
+                if (!stageLocalFile(path, asset, target, sources.mapNotNull { it[path] })) missing += path
+                synchronized(progressLock) {
+                    completed += 1
+                    if (completed < entries.size && completed % reportEvery == 0) report()
+                }
+            }
+        }
+        return missing
+    }
+
+    private fun stageLocalFile(
+        assetPath: String,
+        asset: ParsedManifestAsset,
+        targetFile: File,
+        sources: List<File>,
+    ): Boolean {
+        if (canHold(asset, targetFile) && runCatching { verifyAssetBytes(targetFile, asset) }.isSuccess) return true
+        if (targetFile.exists()) targetFile.delete()
+
+        for (source in sources) {
+            if (!canHold(asset, source)) continue
+            // Hashed as they are written: the copied bytes are what the bundle runs.
+            val copiedHash =
+                runCatching { source.inputStream().use { HashUtils.copyAndHash(it, targetFile) } }.getOrNull()
+            if (copiedHash.equals(asset.fileHash, ignoreCase = true) && targetFile.length() == source.length()) return true
+            targetFile.delete()
+        }
+
+        // Asked first, since it reads the packaged file once where a file the
+        // build re-encoded would fail the comparison below and be read again.
+        val packagedHash = builtInAssetResolver.copyIfSourceMatches(assetPath, asset.fileHash, targetFile)
+        if (packagedHash != null) {
+            val vouched = builtInAssetResolver.packagedHashIfSourceMatches(assetPath, asset.fileHash)
+            if (packagedHash.equals(vouched, ignoreCase = true)) return true
+            targetFile.delete()
+        }
+        return builtInAssetResolver.copyIfMatches(assetPath, asset.fileHash, targetFile)
+    }
+
+    /**
+     * Runs small file operations on a few threads. Each one mostly waits on the
+     * file system, and a wider fan-out takes cores from the app's own threads.
+     */
+    private suspend fun <T> forEachFileInParallel(
+        items: List<T>,
+        action: (T) -> Unit,
+    ) {
+        val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(1, PARALLEL_FILE_OPERATIONS)
+        val next = AtomicInteger()
+        coroutineScope {
+            repeat(threads.coerceAtMost(items.size)) {
+                launch(Dispatchers.IO) {
+                    while (true) {
+                        ensureActive()
+                        val item = items.getOrNull(next.getAndIncrement()) ?: break
+                        action(item)
+                    }
+                }
+            }
         }
     }
 
@@ -2877,12 +2984,10 @@ class BundleFileStorageService(
                         // In v2, `assets` holds only the Hermes patch.
                         throw HotUpdaterException.invalidBundle()
                     }
+                    val stagingFiles = RelativePathResolver.resolveAllInside(tmpDir, manifest.assets.keys)
                     manifest.assets.forEach { (path, asset) ->
                         val descriptor = changedAssets[path]
-                        if (RelativePathResolver.normalizeRelativePath(path) != path ||
-                            path == "manifest.json" ||
-                            RelativePathResolver.resolveInside(tmpDir, path) == null
-                        ) {
+                        if (path == "manifest.json" || path !in stagingFiles) {
                             throw HotUpdaterException.invalidBundle().rejectingArtifact()
                         }
                         if ((fileResolver == null && descriptor?.fileUrl.isNullOrBlank()) ||
@@ -2913,54 +3018,12 @@ class BundleFileStorageService(
             }
             val downloads =
                 updateStep(UpdateFailureStage.INSTALL, UpdateFailureResource.FILE) {
-                    val targetEntries = targetManifest.assets.entries.sortedBy { it.key }
-                    val localDirectories = listOfNotNull(activeBundleDir, finalBundleDir).distinct().filter { it.isDirectory }
-                    val downloads = mutableMapOf<String, ChangedAssetDescriptor>()
-                    targetEntries.forEachIndexed { index, (assetPath, expectedAsset) ->
-                        progressCallback(
-                            UpdateProgressPayload(
-                                progress = 0.15 + 0.05 * index / targetEntries.size.coerceAtLeast(1),
-                                artifactType = "diff",
-                                details = DiffProgressDetails(totalFilesCount = 0, completedFilesCount = 0),
-                            ),
-                        )
-                        val targetFile = RelativePathResolver.resolveInside(tmpDir, assetPath) ?: throw HotUpdaterException.invalidBundle()
-                        targetFile.parentFile?.mkdirs()
-                        if (targetFile.isFile && runCatching { verifyManifestAssetFileOrThrow(targetFile, expectedAsset) }.isSuccess) {
-                            return@forEachIndexed
-                        }
-                        if (targetFile.exists()) targetFile.delete()
-                        var reused = false
-                        for (directory in localDirectories) {
-                            val sourceFile = RelativePathResolver.resolveInside(directory, assetPath) ?: continue
-                            val sourceMatches =
-                                sourceFile.isFile && runCatching { verifyManifestAssetFileOrThrow(sourceFile, expectedAsset) }.isSuccess
-                            if (!sourceMatches) continue
-                            if (runCatching {
-                                    copyBundleFile(sourceFile, targetFile)
-                                    verifyManifestAssetFileOrThrow(targetFile, expectedAsset)
-                                }.isSuccess
-                            ) {
-                                reused = true
-                                break
-                            }
-                            targetFile.delete()
-                        }
-                        if (reused) return@forEachIndexed
-                        if (builtInAssetResolver.copyIfMatches(assetPath, expectedAsset.fileHash, targetFile)) {
-                            // The copy matches the manifest's hash, so a
-                            // signature that still fails is the manifest's own.
-                            verifyStagedAssetOrThrow(targetFile, expectedAsset)
-                            return@forEachIndexed
-                        }
-                        val packagedHash = builtInAssetResolver.copyIfSourceMatches(assetPath, expectedAsset.fileHash, targetFile)
-                        if (packagedHash != null && isBuiltInEquivalent(assetPath, targetFile, expectedAsset)) {
-                            return@forEachIndexed
-                        }
-                        if (packagedHash != null) targetFile.delete()
-                        downloads[assetPath] = plannedAssets.getValue(assetPath)
-                    }
-                    downloads
+                    stageLocalFiles(
+                        assets = targetManifest.assets,
+                        stagingDirectory = tmpDir,
+                        localDirectories = listOfNotNull(activeBundleDir, finalBundleDir).distinct().filter { it.isDirectory },
+                        progressCallback = progressCallback,
+                    ).associateWithTo(mutableMapOf(), plannedAssets::getValue)
                 }
             val builtInPatchBases =
                 updateStep(UpdateFailureStage.INSTALL, UpdateFailureResource.FILE) {
@@ -3095,10 +3158,10 @@ class BundleFileStorageService(
                             val finalIndexFile =
                                 resolveBundleFile(finalBundleDir, bundleId)
                                     ?: throw HotUpdaterException.invalidBundle()
-                            if (!isCompleteBundleDirectory(finalBundleDir, bundleId)) {
-                                throw HotUpdaterException.invalidBundle()
-                            }
-                            // Every file was just verified, so the first launch needs no full check.
+                            // Every file was verified as it was staged and is still
+                            // there, so neither this install nor the first launch
+                            // hashes them again. One interrupted before its backup
+                            // is gone is checked in full when it is recovered.
                             writeLaunchSeal(finalBundleDir, bundleId, finalIndexFile)
                             finalBundleDir.setLastModified(System.currentTimeMillis())
 

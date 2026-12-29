@@ -6,7 +6,7 @@ import android.util.TypedValue
 import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
-import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipFile
 
 interface BuiltInAssetResolver {
@@ -40,6 +40,12 @@ interface BuiltInAssetResolver {
         assetPath: String,
         expectedHash: String,
     ): String? = null
+
+    /**
+     * Shares opened APKs and one index write between the copies made until
+     * the result is closed, which may come from several threads.
+     */
+    fun openBatch(): AutoCloseable = AutoCloseable {}
 }
 
 internal class AndroidBuiltInAssetResolver(
@@ -54,7 +60,11 @@ internal class AndroidBuiltInAssetResolver(
         val locators: MutableMap<String, String>,
     )
 
+    // Covers the index and the batch, not the copies, which run side by side.
     private val lock = Any()
+    private var batches = 0
+    private var hasUnwrittenIndex = false
+    private val sharedApks = mutableMapOf<String, ZipFile>()
 
     // Both are fixed for this process, which an update of the package ends,
     // so one OTA's copies share one lookup and one read of the index.
@@ -65,73 +75,95 @@ internal class AndroidBuiltInAssetResolver(
     private val sourceHashes: Map<String, String> by lazy { readSourceHashes() }
 
     /** Packaged bytes' hashes by locator, read from the APK in this process only. */
-    private val packagedHashes = mutableMapOf<String, String>()
+    private val packagedHashes = ConcurrentHashMap<String, String>()
 
     override fun copyIfMatches(
         assetPath: String,
         expectedHash: String,
         destination: File,
-    ): Boolean =
-        synchronized(lock) {
-            val normalizedPath = RelativePathResolver.normalizeRelativePath(assetPath) ?: return@synchronized false
-            val packageIdentity = packageIdentity() ?: return@synchronized false
-            val index = readIndex(packageIdentity)
-            val cachedLocator = index.locators[normalizedPath]
-            if (cachedLocator != null && copyLocatorIfMatches(cachedLocator, expectedHash, destination)) {
-                return@synchronized true
+    ): Boolean {
+        val normalizedPath = RelativePathResolver.normalizeRelativePath(assetPath) ?: return false
+        val cachedLocator =
+            synchronized(lock) {
+                val packageIdentity = packageIdentity() ?: return false
+                readIndex(packageIdentity).locators[normalizedPath]
             }
+        if (cachedLocator != null && copyLocatorIfMatches(cachedLocator, expectedHash, destination)) return true
 
-            val locator = resolveLocator(normalizedPath) ?: return@synchronized false
-            if (!copyLocatorIfMatches(locator, expectedHash, destination)) return@synchronized false
-
-            index.locators[normalizedPath] = locator
-            writeIndex(index)
-            true
-        }
+        val locator = resolveLocator(normalizedPath) ?: return false
+        if (locator == cachedLocator || !copyLocatorIfMatches(locator, expectedHash, destination)) return false
+        remember(normalizedPath, locator)
+        return true
+    }
 
     override fun copyIfSourceMatches(
         assetPath: String,
         expectedHash: String,
         destination: File,
-    ): String? =
-        synchronized(lock) {
-            val normalizedPath = RelativePathResolver.normalizeRelativePath(assetPath) ?: return@synchronized null
-            if (!sourceHashes[normalizedPath].equals(expectedHash, ignoreCase = true)) return@synchronized null
-            val packageIdentity = packageIdentity() ?: return@synchronized null
-            // Resolved again, never from the cached index in app storage.
-            val locator = resolveLocator(normalizedPath) ?: return@synchronized null
-            val packagedHash = copyLocator(locator, destination) { true } ?: return@synchronized null
-            packagedHashes[locator] = packagedHash
-
-            val index = readIndex(packageIdentity)
-            index.locators[normalizedPath] = locator
-            writeIndex(index)
-            packagedHash
-        }
+    ): String? {
+        val normalizedPath = RelativePathResolver.normalizeRelativePath(assetPath) ?: return null
+        if (!sourceHashes[normalizedPath].equals(expectedHash, ignoreCase = true)) return null
+        // Resolved again, never from the cached index in app storage.
+        val locator = resolveLocator(normalizedPath) ?: return null
+        val packagedHash = copyLocator(locator, destination) { true } ?: return null
+        packagedHashes[locator] = packagedHash
+        remember(normalizedPath, locator)
+        return packagedHash
+    }
 
     override fun packagedHashIfSourceMatches(
         assetPath: String,
         expectedHash: String,
-    ): String? =
+    ): String? {
+        val normalizedPath = RelativePathResolver.normalizeRelativePath(assetPath) ?: return null
+        if (!sourceHashes[normalizedPath].equals(expectedHash, ignoreCase = true)) return null
+        val locator = resolveLocator(normalizedPath) ?: return null
+        return packagedHashes[locator] ?: hashLocator(locator)?.also { packagedHashes[locator] = it }
+    }
+
+    override fun openBatch(): AutoCloseable {
+        synchronized(lock) { batches += 1 }
+        return AutoCloseable {
+            synchronized(lock) {
+                batches -= 1
+                if (batches > 0) return@synchronized
+                sharedApks.values.forEach { runCatching { it.close() } }
+                sharedApks.clear()
+                val index = cachedIndex
+                if (hasUnwrittenIndex && index != null) writeIndex(index)
+                hasUnwrittenIndex = false
+            }
+        }
+    }
+
+    /** Records where [assetPath] was found, for the next install's first try. */
+    private fun remember(
+        assetPath: String,
+        locator: String,
+    ) {
         synchronized(lock) {
-            val normalizedPath = RelativePathResolver.normalizeRelativePath(assetPath) ?: return@synchronized null
-            if (!sourceHashes[normalizedPath].equals(expectedHash, ignoreCase = true)) return@synchronized null
-            val locator = resolveLocator(normalizedPath) ?: return@synchronized null
-            packagedHashes[locator] ?: hashLocator(locator)?.also { packagedHashes[locator] = it }
+            val index = readIndex(packageIdentity() ?: return)
+            index.locators[assetPath] = locator
+            if (batches > 0) hasUnwrittenIndex = true else writeIndex(index)
+        }
+    }
+
+    /**
+     * An opened [apk] and whether the caller closes it. Opening one reads the
+     * whole table of its entries, so a batch opens each APK once.
+     */
+    private fun openApk(apk: File): Pair<ZipFile, Boolean> =
+        synchronized(lock) {
+            if (batches == 0) {
+                ZipFile(apk) to true
+            } else {
+                sharedApks.getOrPut(apk.absolutePath) { ZipFile(apk) } to false
+            }
         }
 
     private fun hashLocator(locator: String): String? =
         try {
-            openLocator(locator)?.use { source ->
-                val digest = MessageDigest.getInstance("SHA-256")
-                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                while (true) {
-                    val count = source.read(buffer)
-                    if (count < 0) break
-                    digest.update(buffer, 0, count)
-                }
-                digest.digest().joinToString("") { "%02x".format(it) }
-            }
+            openLocator(locator)?.use(HashUtils::calculateSHA256)
         } catch (_: Exception) {
             null
         }
@@ -205,8 +237,11 @@ internal class AndroidBuiltInAssetResolver(
             val entry = value.string?.toString() ?: return null
             installedApks().firstNotNullOfOrNull { apk ->
                 try {
-                    ZipFile(apk).use { zip ->
+                    val (zip, isOwned) = openApk(apk)
+                    try {
                         if (zip.getEntry(entry) == null) null else "zip:${apk.absolutePath}!$entry"
+                    } finally {
+                        if (isOwned) zip.close()
                     }
                 } catch (_: Exception) {
                     null
@@ -246,19 +281,7 @@ internal class AndroidBuiltInAssetResolver(
         val tempFile = File(destination.parentFile, "${destination.name}.builtin.tmp")
         return try {
             destination.parentFile?.mkdirs()
-            val digest = MessageDigest.getInstance("SHA-256")
-            input.use { source ->
-                tempFile.outputStream().use { output ->
-                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                    while (true) {
-                        val count = source.read(buffer)
-                        if (count < 0) break
-                        digest.update(buffer, 0, count)
-                        output.write(buffer, 0, count)
-                    }
-                }
-            }
-            val actualHash = digest.digest().joinToString("") { "%02x".format(it) }
+            val actualHash = input.use { source -> HashUtils.copyAndHash(source, tempFile) }
             if (!accepts(actualHash)) {
                 tempFile.delete()
                 null
@@ -288,10 +311,10 @@ internal class AndroidBuiltInAssetResolver(
                     if (separator < 0) return null
                     val apk = File(locator.substring(4, separator))
                     if (installedApks().none { it.absolutePath == apk.absolutePath }) return null
-                    val zip = ZipFile(apk)
+                    val (zip, isOwned) = openApk(apk)
                     val entry =
                         zip.getEntry(locator.substring(separator + 1)) ?: run {
-                            zip.close()
+                            if (isOwned) zip.close()
                             return null
                         }
                     val stream = zip.getInputStream(entry)
@@ -306,7 +329,7 @@ internal class AndroidBuiltInAssetResolver(
 
                         override fun close() {
                             stream.close()
-                            zip.close()
+                            if (isOwned) zip.close()
                         }
                     }
                 }
