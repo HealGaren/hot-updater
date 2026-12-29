@@ -1,13 +1,11 @@
 package com.hotupdater
 
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
-import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -19,6 +17,9 @@ object BsdiffPatch {
     private val HEADER_BYTES = HEADER.toByteArray(Charsets.US_ASCII)
     private const val HEADER_SIZE = 24
     private const val STREAM_BUFFER_SIZE = 64 * 1024
+    private const val OUTPUT_BUFFER_SIZE = 256 * 1024
+    private const val BASE_PAGE_SIZE = 16 * 1024
+    private const val BASE_PAGE_COUNT = 128
 
     fun apply(
         baseFile: File,
@@ -38,11 +39,8 @@ object BsdiffPatch {
 
         try {
             RandomAccessFileBaseReader(RandomAccessFile(baseFile, "r")).use { baseReader ->
-                // The bzip2 decoder reads its input a byte at a time.
-                BufferedInputStream(FileInputStream(patchFile), STREAM_BUFFER_SIZE).use { patchStream ->
-                    BufferedOutputStream(FileOutputStream(tempOutputFile), STREAM_BUFFER_SIZE).use { outputStream ->
-                        apply(baseReader, patchStream, outputStream)
-                    }
+                BufferedOutputStream(FileOutputStream(tempOutputFile), OUTPUT_BUFFER_SIZE).use { outputStream ->
+                    apply(baseReader, patchFile.readBytes(), outputStream)
                 }
             }
 
@@ -64,22 +62,22 @@ object BsdiffPatch {
         patchBytes: ByteArray,
     ): ByteArray {
         RandomAccessByteArray(baseBytes).use { baseReader ->
-            ByteArrayInputStream(patchBytes).use { patchStream ->
-                ByteArrayOutputStream().use { outputStream ->
-                    apply(baseReader, patchStream, outputStream)
-                    return outputStream.toByteArray()
-                }
+            ByteArrayOutputStream().use { outputStream ->
+                apply(baseReader, patchBytes, outputStream)
+                return outputStream.toByteArray()
             }
         }
     }
 
     private fun apply(
         baseReader: BaseReader,
-        patchStream: InputStream,
+        patchBytes: ByteArray,
         outputStream: OutputStream,
     ) {
-        val header = ByteArray(HEADER_SIZE)
-        readExactly(patchStream, header)
+        if (patchBytes.size < HEADER_SIZE) {
+            throw EOFException("Unexpected end of ENDSLEY/BSDIFF43 stream")
+        }
+        val header = patchBytes.copyOfRange(0, HEADER_SIZE)
 
         if (!header.copyOfRange(0, 16).contentEquals(HEADER_BYTES)) {
             throw IllegalArgumentException("Invalid ENDSLEY/BSDIFF43 header")
@@ -96,9 +94,15 @@ object BsdiffPatch {
         var oldPos = 0L
         var outputSize = 0L
 
-        BZip2CompressorInputStream(patchStream, true).use { patchReader ->
+        val patchStream =
+            ParallelBzip2InputStream.open(patchBytes, HEADER_SIZE)
+                ?: BZip2CompressorInputStream(
+                    ByteArrayInputStream(patchBytes, HEADER_SIZE, patchBytes.size - HEADER_SIZE),
+                    true,
+                )
+        patchStream.use { patchReader ->
+            val controlBytes = ByteArray(24)
             while (outputSize < newSize) {
-                val controlBytes = ByteArray(24)
                 readExactly(patchReader, controlBytes)
 
                 val addLen = readOfft(controlBytes, 0)
@@ -231,15 +235,41 @@ object BsdiffPatch {
     ) : BaseReader {
         private val length = file.length()
 
+        // A patch names tens of thousands of short ranges that step back and
+        // forth over a few regions, so the base is read through a page cache.
+        private val bytes = ByteArray(BASE_PAGE_SIZE * BASE_PAGE_COUNT)
+        private val pages = LongArray(BASE_PAGE_COUNT) { -1L }
+
         override fun readAt(
             offset: Long,
             target: ByteArray,
             count: Int,
         ) {
             fillBaseBytes(offset, length, target, count) { position, buffer, bufferOffset, length ->
-                file.seek(position)
-                file.readFully(buffer, bufferOffset, length)
+                var copied = 0
+                while (copied < length) {
+                    val wanted = position + copied
+                    val skipped = (wanted % BASE_PAGE_SIZE).toInt()
+                    val from = loadPage(wanted / BASE_PAGE_SIZE) + skipped
+                    val available = min(length - copied, BASE_PAGE_SIZE - skipped)
+                    bytes.copyInto(buffer, bufferOffset + copied, from, from + available)
+                    copied += available
+                }
             }
+        }
+
+        /** Where [page] starts in [bytes], once it is there. */
+        private fun loadPage(page: Long): Int {
+            val slot = (page % BASE_PAGE_COUNT).toInt()
+            val start = slot * BASE_PAGE_SIZE
+            if (pages[slot] != page) {
+                pages[slot] = -1L
+                val position = page * BASE_PAGE_SIZE
+                file.seek(position)
+                file.readFully(bytes, start, min(BASE_PAGE_SIZE.toLong(), length - position).toInt())
+                pages[slot] = page
+            }
+            return start
         }
 
         override fun close() = file.close()
