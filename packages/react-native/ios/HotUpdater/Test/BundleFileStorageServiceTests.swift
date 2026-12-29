@@ -3927,6 +3927,62 @@ struct BundleFileStorageServiceTests {
             == fixture.target)
     }
 
+    /// The manifest is answered only once the patch was asked for, so this
+    /// install cannot finish if the patch waits for the manifest.
+    @Test
+    func thePatchDownloadsWhileTheManifestDoes() throws {
+        let root = try makeWorkingDirectory()
+        defer { cleanupWorkingDirectory(root) }
+        let image = Data("unchanged image".utf8)
+        let fixture = try makePatchFixture(in: root,
+            extraBaseFiles: ["assets/image.png": image], extraTargetFiles: ["assets/image.png": image])
+        let downloads = MappingDownloadService(contents: [
+            fixture.manifestURL: fixture.manifest,
+            fixture.patchURL: fixture.patch,
+        ])
+        let held = HoldingDownloadService(downloads, holding: fixture.manifestURL, until: fixture.patchURL)
+        let service = makeStorageService(documentsDirectory: root, preferences: fixture.preferences,
+            downloadService: held, builtInAssetResolver: MappingBuiltInAssetResolver(contents: [:]))
+
+        var assets = fixture.assets
+        assets["assets/image.png"] = ChangedAssetDescriptor(
+            fileUrl: URL(string: "https://example.com/image.png")!, fileHash: try #require(sha256(image, in: root)))
+        let result = updateBundle(service, bundleId: "target", manifestURL: fixture.manifestURL,
+            manifestHash: fixture.manifestHash, assets: assets)
+
+        #expect((try? result.get()) == UpdateDelivery(method: .patch, patchFallback: false))
+        #expect(held.overlapped)
+        let target = root.appendingPathComponent("bundle-store/target")
+        #expect(try Data(contentsOf: target.appendingPathComponent("index.ios.bundle")) == fixture.target)
+        #expect(try Data(contentsOf: target.appendingPathComponent("assets/image.png")) == image)
+    }
+
+    /// What started early is worth nothing without the manifest.
+    @Test
+    func aManifestThatFailsLeavesNothingOfTheEarlyWork() throws {
+        let root = try makeWorkingDirectory()
+        defer { cleanupWorkingDirectory(root) }
+        let image = Data("unchanged image".utf8)
+        let fixture = try makePatchFixture(in: root,
+            extraBaseFiles: ["assets/image.png": image], extraTargetFiles: ["assets/image.png": image])
+        let downloads = MappingDownloadService(contents: [
+            fixture.manifestURL: Data("another manifest".utf8),
+            fixture.patchURL: fixture.patch,
+        ])
+        let held = HoldingDownloadService(downloads, holding: fixture.manifestURL, until: fixture.patchURL)
+        let service = makeStorageService(documentsDirectory: root, preferences: fixture.preferences,
+            downloadService: held, builtInAssetResolver: MappingBuiltInAssetResolver(contents: [:]))
+
+        let result = updateBundle(service, bundleId: "target", manifestURL: fixture.manifestURL,
+            manifestHash: fixture.manifestHash, assets: fixture.assets)
+
+        #expect(result.failureError != nil)
+        let left = (FileManager.default.enumerator(atPath: root.path)?.allObjects as? [String] ?? [])
+            .filter { $0.contains("early-") || $0.contains("target") }
+        #expect(left == [])
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("bundle-store/base/index.ios.bundle").path))
+    }
+
     @Test
     func reportsPatchDeliveryWithFallbackForAnotherFile() throws {
         let root = try makeWorkingDirectory()
@@ -6242,6 +6298,52 @@ private final class RecordingArtifactFileResolver: ArtifactFileResolver {
         return Dictionary(uniqueKeysWithValues: paths.map {
             ($0, ResolvedArtifactFile(url: urlOf($0), compression: nil))
         })
+    }
+}
+
+/// Starts `held` only after `release` was asked for, or after two seconds.
+private final class HoldingDownloadService: DownloadService {
+    private let downloads: DownloadService
+    private let held: URL
+    private let release: URL
+    private let asked = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var didOverlap = false
+
+    init(_ downloads: DownloadService, holding held: URL, until release: URL) {
+        self.downloads = downloads
+        self.held = held
+        self.release = release
+    }
+
+    var overlapped: Bool { locked(lock) { didOverlap } }
+
+    func downloadFile(
+        from url: URL,
+        to destination: String,
+        fileSizeHandler: ((Int64) -> Void)?,
+        progressHandler: @escaping (DownloadProgress) -> Void,
+        completion: @escaping (Result<URL, Error>) -> Void
+    ) -> URLSessionDownloadTask? {
+        let start = {
+            self.downloads.downloadFile(
+                from: url, to: destination, fileSizeHandler: fileSizeHandler,
+                progressHandler: progressHandler, completion: completion
+            )
+        }
+        if url == release { asked.signal() }
+        guard url == held else { return start() }
+        // A thread of its own: tests in parallel may hold every queue thread.
+        Thread {
+            let overlapped = self.asked.wait(timeout: .now() + 2) == .success
+            locked(self.lock) { self.didOverlap = overlapped }
+            _ = start()
+        }.start()
+        return nil
+    }
+
+    func cancelInProcessTransfers() {
+        downloads.cancelInProcessTransfers()
     }
 }
 

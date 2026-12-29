@@ -445,6 +445,9 @@ class BundleFileStorageService: BundleStorageService {
     private static let nilUUID = "00000000-0000-0000-0000-000000000000"
     /// Files downloaded at once when the archive is not used.
     static let parallelFileDownloads = 16
+    /// Patches started before the plan is known. A bundle has one executable,
+    /// so more than a few mean a response this shortcut was not made for.
+    private static let maximumEarlyPatches = 4
     /// How often staging local files reports progress. Each report crosses to
     /// JavaScript, and one per file took longer than some of the files.
     private static let localStagingProgressSteps = 20
@@ -834,6 +837,7 @@ class BundleFileStorageService: BundleStorageService {
         destinationPath: String,
         expectedHash: String,
         tempDirectory: String,
+        earlyPatch: EarlyPatch?,
         files: inout [UpdateProgressPayload.DiffProgressFileSnapshot],
         progressHandler: @escaping (UpdateProgressPayload) -> Void
     ) -> Bool {
@@ -884,16 +888,31 @@ class BundleFileStorageService: BundleStorageService {
             )
         }
 
-        let result = producePatchedFile(
-            assetPath: assetPath,
-            patch: patch,
-            sourcePath: sourcePath,
-            sourceVerified: currentBundleId == nil,
-            patchPath: patchTempPath(tempDirectory: tempDirectory, assetPath: assetPath),
-            outputPath: destinationPath,
-            expectedHash: expectedHash,
-            progressHandler: onProgress
-        )
+        let result: PatchResult
+        if let earlyPatch {
+            let early = earlyPatch.wait(progressHandler: onProgress)
+            if early == .applied {
+                // The bytes were hashed as they are; now there is a hash to match.
+                let matches = earlyPatch.outputHash?.caseInsensitiveCompare(expectedHash) == .orderedSame
+                let moved = matches &&
+                    (try? fileSystem.moveItem(atPath: earlyPatch.outputPath, toPath: destinationPath)) != nil
+                if !moved { installs.processed(path: assetPath, method: .bsdiff, outcome: .failed) }
+                result = moved ? .applied : .failed
+            } else {
+                result = early
+            }
+        } else {
+            result = producePatchedFile(
+                assetPath: assetPath,
+                patch: patch,
+                sourcePath: sourcePath,
+                sourceVerified: currentBundleId == nil,
+                patchPath: patchTempPath(tempDirectory: tempDirectory, assetPath: assetPath),
+                outputPath: destinationPath,
+                acceptOutput: { $0.caseInsensitiveCompare(expectedHash) == .orderedSame },
+                progressHandler: onProgress
+            )
+        }
         switch result {
         case .applied:
             return true
@@ -917,8 +936,8 @@ class BundleFileStorageService: BundleStorageService {
     }
 
     /// Downloads `patch` and applies it to `sourcePath`. When it returns
-    /// `.applied`, the bytes at `outputPath` match `expectedHash`; otherwise
-    /// nothing is there.
+    /// `.applied`, `acceptOutput` took the hash of the bytes at `outputPath`;
+    /// otherwise nothing is there.
     private func producePatchedFile(
         assetPath: String,
         patch: BsdiffPatchDescriptor,
@@ -926,7 +945,8 @@ class BundleFileStorageService: BundleStorageService {
         sourceVerified: Bool,
         patchPath: String,
         outputPath: String,
-        expectedHash: String,
+        acceptOutput: (String) -> Bool,
+        downloads: UpdateDownloads? = nil,
         progressHandler: @escaping (DownloadProgress) -> Void
     ) -> PatchResult {
         guard sourceVerified || (
@@ -950,6 +970,7 @@ class BundleFileStorageService: BundleStorageService {
             from: patch.patchUrl,
             to: patchPath,
             transfer: (assetPath, .bsdiff),
+            stop: downloads,
             progressHandler: progressHandler
         ), HashUtils.verifyHash(
             fileURL: patchFileURL,
@@ -958,10 +979,8 @@ class BundleFileStorageService: BundleStorageService {
             patchPath: patchPath,
             basePath: sourcePath,
             outputPath: outputPath
-        ), HashUtils.verifyHash(
-            fileURL: URL(fileURLWithPath: outputPath),
-            expectedHash: expectedHash
-        ) else {
+        ), let outputHash = HashUtils.calculateSHA256(fileURL: URL(fileURLWithPath: outputPath)),
+        acceptOutput(outputHash) else {
             return .failed
         }
 
@@ -974,6 +993,69 @@ class BundleFileStorageService: BundleStorageService {
         )
         applied = true
         return .applied
+    }
+
+    /// Runs the running bundle's patches while the manifest downloads and the
+    /// unchanged files are staged. They depend on neither: the response that
+    /// offers a patch names its base and its own hash. The result stays in
+    /// scratch space until the verified manifest names the hash its bytes
+    /// have. Built-in bases are left to the plan, which copies them first.
+    private func startEarlyPatches(
+        changedAssets: [String: ChangedAssetDescriptor],
+        currentBundleId: String?,
+        currentBundleDir: String?,
+        stagingDirectory: String,
+        targetDirectory: String,
+        tempDirectory: String
+    ) -> [String: EarlyPatch] {
+        guard let currentBundleId, let currentBundleDir else { return [:] }
+        let candidates = changedAssets.filter { path, asset in
+            guard let patch = asset.patch,
+                  isPatchForRunningBundle(patch, currentBundleId: currentBundleId),
+                  FileUtilities.normalizedRelativePath(from: path) == path,
+                  patch.baseFileHash.caseInsensitiveCompare(asset.fileHash) != .orderedSame else { return false }
+            // A retry, or a target still on disk, may already hold the file.
+            return ![stagingDirectory, targetDirectory].contains {
+                fileSystem.fileExists(atPath: ($0 as NSString).appendingPathComponent(path))
+            }
+        }
+        guard candidates.count <= Self.maximumEarlyPatches else { return [:] }
+
+        var early: [String: EarlyPatch] = [:]
+        for (order, candidate) in candidates.sorted(by: { $0.key < $1.key }).enumerated() {
+            let (path, asset) = candidate
+            guard let patch = asset.patch else { continue }
+            let directory = (tempDirectory as NSString).appendingPathComponent("early-\(order)")
+            guard fileSystem.createDirectory(atPath: directory) else { continue }
+            let run = EarlyPatch(
+                outputPath: (directory as NSString).appendingPathComponent("output")
+            )
+            early[path] = run
+            run.start {
+                self.producePatchedFile(
+                    assetPath: path,
+                    patch: patch,
+                    sourcePath: (currentBundleDir as NSString).appendingPathComponent(path),
+                    sourceVerified: false,
+                    patchPath: (directory as NSString).appendingPathComponent("patch.bsdiff"),
+                    outputPath: run.outputPath,
+                    acceptOutput: run.accept,
+                    downloads: run.downloads,
+                    progressHandler: run.report
+                )
+            }
+        }
+        return early
+    }
+
+    /// Stops the patches still running and waits for them, so nothing writes
+    /// to scratch space after its install.
+    private func stopEarlyPatches(_ patches: [EarlyPatch]) {
+        let running = patches.filter { !$0.isFinished }
+        guard !running.isEmpty else { return }
+        running.forEach { $0.cancel() }
+        downloadService.cancelInProcessTransfers()
+        running.forEach { _ = $0.wait() }
     }
 
     /// Checks a file against a manifest entry of a verified manifest. The
@@ -2103,12 +2185,16 @@ class BundleFileStorageService: BundleStorageService {
         to destination: String,
         retrying: Bool = true,
         transfer: (path: String, method: InstallReports.Method)? = nil,
+        stop: UpdateDownloads? = nil,
+        onStart: (() -> Void)? = nil,
         progressHandler: @escaping (DownloadProgress) -> Void
     ) -> Result<URL, Error> {
         var attempt = 1
         while true {
             let index = transfer.flatMap { installs.beginTransfer(path: $0.path, method: $0.method) }
-            let result = downloadFileOnce(from: url, to: destination, transferIndex: index) { progress in
+            let result = downloadFileOnce(
+                from: url, to: destination, transferIndex: index, stop: stop, onStart: attempt == 1 ? onStart : nil
+            ) { progress in
                 if let index {
                     self.installs.received(index, bytes: progress.downloadedBytes, total: progress.totalBytes)
                 }
@@ -2145,6 +2231,8 @@ class BundleFileStorageService: BundleStorageService {
         from url: URL,
         to destination: String,
         transferIndex: Int?,
+        stop: UpdateDownloads?,
+        onStart: (() -> Void)?,
         progressHandler: @escaping (DownloadProgress) -> Void
     ) -> Result<URL, Error> {
         let semaphore = DispatchSemaphore(value: 0)
@@ -2153,8 +2241,8 @@ class BundleFileStorageService: BundleStorageService {
         runningUpdateLock.lock()
         let downloads = runningUpdateDownloads
         runningUpdateLock.unlock()
-        if downloads?.isStopped == true {
-            NSLog("[BundleStorage] Not downloading \(url.lastPathComponent): the update's background time ran out")
+        if downloads?.isStopped == true || stop?.isStopped == true {
+            NSLog("[BundleStorage] Not downloading \(url.lastPathComponent): the update stopped its downloads")
             return .failure(URLError(.cancelled))
         }
 
@@ -2169,9 +2257,10 @@ class BundleFileStorageService: BundleStorageService {
         }
         // The background time ran out while this download started, after
         // the stop cancelled the ones running.
-        if downloads?.isStopped == true {
+        if downloads?.isStopped == true || stop?.isStopped == true {
             downloadService.cancelInProcessTransfers()
         }
+        onStart?()
 
         semaphore.wait()
         if let transferIndex {
@@ -2859,6 +2948,8 @@ class BundleFileStorageService: BundleStorageService {
         currentBundleId: String?,
         currentBundleDir: String?,
         builtInBasePath: String?,
+        earlyPatch: EarlyPatch?,
+        fileResolver: ArtifactFileResolver?,
         destinationPath: String,
         tempDirectory: String,
         progressFile: UpdateProgressPayload.DiffProgressFileSnapshot,
@@ -2866,6 +2957,7 @@ class BundleFileStorageService: BundleStorageService {
     ) throws -> AssetInstallOutcome {
         let expectedHash = expectedAsset.fileHash
         var diffFiles = [progressFile]
+        var changedAsset = changedAsset
         let patched = applyPatchAssetIfPossible(
             assetPath: assetPath,
             changedAsset: changedAsset,
@@ -2875,6 +2967,7 @@ class BundleFileStorageService: BundleStorageService {
             destinationPath: destinationPath,
             expectedHash: expectedHash,
             tempDirectory: tempDirectory,
+            earlyPatch: earlyPatch,
             files: &diffFiles,
             progressHandler: progressHandler
         )
@@ -2905,6 +2998,17 @@ class BundleFileStorageService: BundleStorageService {
                 files: diffFiles
             )
             return .patched
+        }
+
+        // The plan left this file's URL out while its patch was running.
+        if changedAsset.fileUrl == nil, let fileResolver {
+            var unresolved = [assetPath: changedAsset]
+            do {
+                try resolveFileUrls(fileResolver: fileResolver, downloads: &unresolved)
+            } catch {
+                throw UpdateFailureError.classifying(error, during: .transfer, resource: .file)
+            }
+            changedAsset = unresolved[assetPath] ?? changedAsset
         }
 
         guard let changedAssetFileUrl = changedAsset.fileUrl else {
@@ -3053,10 +3157,12 @@ class BundleFileStorageService: BundleStorageService {
         for name in try fileSystem.contentsOfDirectory(atPath: directory) {
             let relativePath = prefix + name
             let path = (directory as NSString).appendingPathComponent(name)
+            // Files copied early make this nearly every file of the bundle.
+            if assets.contains(relativePath), fileSystem.isRegularFile(atPath: path) { continue }
             let type = try fileSystem.attributesOfItem(atPath: path)[.type] as? FileAttributeType
             if type == .typeDirectory, assets.contains(where: { $0.hasPrefix(relativePath + "/") }) {
                 try pruneStagingDirectory(path, assets: assets, prefix: relativePath + "/")
-            } else if type != .typeRegular || !assets.contains(relativePath) {
+            } else {
                 try fileSystem.removeItem(atPath: path)
             }
         }
@@ -3315,10 +3421,49 @@ class BundleFileStorageService: BundleStorageService {
         return updatedMetadata
     }
 
+    /// Copies the running bundle's files into the staging directory while the
+    /// target's manifest downloads: nearly every file of an update is one the
+    /// device already has. Nothing here is trusted yet. The plan keeps a copy
+    /// only when the verified manifest names the hash its bytes have.
+    private func stageRunningBundle(
+        _ early: EarlyStaging,
+        from currentBundleDir: String,
+        to stagingDirectory: String,
+        changedAssets: [String: ChangedAssetDescriptor]
+    ) {
+        guard let json = readManifest(in: currentBundleDir),
+              let manifest = parseBundleManifest(from: json) else { return }
+        // A changed file has no use for its old bytes.
+        let paths = manifest.assets.compactMap { path, asset -> String? in
+            guard path != "manifest.json" else { return nil }
+            guard let changed = changedAssets[path] else { return path }
+            return changed.fileHash.caseInsensitiveCompare(asset.fileHash) == .orderedSame ? path : nil
+        }.sorted()
+        for directory in Set(paths.map { ($0 as NSString).deletingLastPathComponent }) {
+            _ = fileSystem.createDirectory(atPath: (stagingDirectory as NSString).appendingPathComponent(directory))
+        }
+        ParallelFiles.forEach(count: paths.count) { index in
+            guard !early.isStopped else { return false }
+            let path = paths[index]
+            let source = (currentBundleDir as NSString).appendingPathComponent(path)
+            let destination = (stagingDirectory as NSString).appendingPathComponent(path)
+            // An interrupted install's file is the plan's to judge.
+            guard fileSystem.isRegularFile(atPath: source),
+                  !fileSystem.fileExists(atPath: destination),
+                  (try? fileSystem.copyItem(atPath: source, toPath: destination)) != nil else { return true }
+            if let size = fileSystem.regularFileSize(atPath: destination),
+               let hash = HashUtils.calculateSHA256(fileURL: URL(fileURLWithPath: destination)) {
+                early.add(path, EarlyStaging.File(size: size, hash: hash))
+            }
+            return true
+        }
+    }
+
     /// Stages every target file the device already has and returns the rest.
     private func stageLocalFiles(
         assets: [String: ParsedManifestAsset],
         destinations: [String: String],
+        copied: [String: EarlyStaging.File],
         localDirectories: [String],
         progressHandler: @escaping (UpdateProgressPayload) -> Void
     ) throws -> Set<String> {
@@ -3351,6 +3496,7 @@ class BundleFileStorageService: BundleStorageService {
                         path: path,
                         asset: asset,
                         destination: destinations[path]!,
+                        copied: copied[path],
                         localDirectories: localDirectories
                     )
                     lock.lock()
@@ -3379,10 +3525,17 @@ class BundleFileStorageService: BundleStorageService {
         path: String,
         asset: ParsedManifestAsset,
         destination: String,
+        copied: EarlyStaging.File?,
         localDirectories: [String]
     ) throws -> Bool {
-        if canHold(asset, atPath: destination),
-           (try? verifyAssetBytes(atPath: destination, asset: asset)) != nil {
+        if let copied {
+            if copied.hash.caseInsensitiveCompare(asset.fileHash) == .orderedSame,
+               asset.byteSize == nil || asset.byteSize == copied.size,
+               fileSystem.regularFileSize(atPath: destination) == copied.size {
+                return true
+            }
+        } else if canHold(asset, atPath: destination),
+                  (try? verifyAssetBytes(atPath: destination, asset: asset)) != nil {
             return true
         }
         if fileSystem.fileExists(atPath: destination) { try fileSystem.removeItem(atPath: destination) }
@@ -3446,6 +3599,10 @@ class BundleFileStorageService: BundleStorageService {
         // The running step classifies the errors whose type does not.
         var failurePhase = UpdatePhase.storage
         var failureResource: UpdateFailureResource?
+        let earlyStaging = EarlyStaging()
+        var earlyPatches: [String: EarlyPatch] = [:]
+        // Whether the staging directory holds nothing but unchecked copies.
+        var stagingIsSpeculative = false
 
         do {
             try recoverInterruptedPromotion(finalDirectory: realDir)
@@ -3460,6 +3617,27 @@ class BundleFileStorageService: BundleStorageService {
             switch self.downloadFileSynchronously(
                 from: manifestUrl,
                 to: tempManifestPath,
+                onStart: {
+                    // Neither waits for the manifest, so both share its round trip.
+                    earlyPatches = self.startEarlyPatches(
+                        changedAssets: changedAssets,
+                        currentBundleId: currentBundleId,
+                        currentBundleDir: currentBundleDir,
+                        stagingDirectory: tmpDir,
+                        targetDirectory: realDir,
+                        tempDirectory: tempDirectory
+                    )
+                    // A target still on disk already has most of its files.
+                    if let currentBundleDir, !self.fileSystem.fileExists(atPath: realDir),
+                       self.fileSystem.fileExists(atPath: currentBundleDir) {
+                        stagingIsSpeculative = !self.fileSystem.fileExists(atPath: tmpDir)
+                        earlyStaging.start {
+                            self.stageRunningBundle(
+                                earlyStaging, from: currentBundleDir, to: tmpDir, changedAssets: changedAssets
+                            )
+                        }
+                    }
+                },
                 progressHandler: { progress in
                     self.emitDiffProgress(
                         progressHandler: progressHandler,
@@ -3576,15 +3754,24 @@ class BundleFileStorageService: BundleStorageService {
             guard self.fileSystem.createDirectory(atPath: tmpDir) else {
                 throw BundleStorageError.directoryCreationFailed
             }
+            // Joined before anything else touches the staging directory.
+            let copied = earlyStaging.finish()
+            stagingIsSpeculative = false
             try pruneStagingDirectory(tmpDir, assets: Set(targetManifest.assets.keys))
             let localDirectories = [currentBundleDir, realDir].compactMap { $0 }.filter { fileSystem.fileExists(atPath: $0) }
             let missing = try stageLocalFiles(
                 assets: targetManifest.assets,
                 destinations: destinations,
+                copied: copied,
                 localDirectories: localDirectories,
                 progressHandler: progressHandler
             )
             var downloads = plannedAssets.filter { missing.contains($0.key) }
+
+            // A file the device had after all needs no patch.
+            let unusedPatches = earlyPatches.filter { path, _ in downloads[path] == nil }
+            stopEarlyPatches(Array(unusedPatches.values))
+            for path in unusedPatches.keys { earlyPatches[path] = nil }
 
             var archiveInstalled = false
             var patchedFiles = false
@@ -3604,6 +3791,8 @@ class BundleFileStorageService: BundleStorageService {
                 currentBundleId: currentBundleId,
                 builtInPatchBases: builtInPatchBases
             ), let archive = targetManifest.archive, let archiveUrl {
+                stopEarlyPatches(Array(earlyPatches.values))
+                earlyPatches = [:]
                 do {
                     installs.plan(["bundle.tar.br"])
                     diffFiles = try UpdateFailureError.during(.storage, resource: .archive) {
@@ -3631,7 +3820,11 @@ class BundleFileStorageService: BundleStorageService {
                     self.installs.setPhase(.downloading)
                     failurePhase = .transfer
                     failureResource = .file
-                    try resolveFileUrls(fileResolver: fileResolver, downloads: &downloads)
+                    // A file whose patch is already running asks for its URL
+                    // only when the patch fails.
+                    var unresolved = downloads.filter { earlyPatches[$0.key] == nil }
+                    try resolveFileUrls(fileResolver: fileResolver, downloads: &unresolved)
+                    downloads.merge(unresolved) { _, resolved in resolved }
                     failurePhase = .storage
                     failureResource = nil
                 }
@@ -3647,6 +3840,7 @@ class BundleFileStorageService: BundleStorageService {
                     let expectedAsset = targetManifest.assets[assetPath]!
                     let descriptor = downloads[assetPath]!
                     let destinationPath = destinations[assetPath]!
+                    let earlyPatch = earlyPatches[assetPath]
                     // Separate temp namespaces also avoid collisions between flattened asset paths.
                     let workerTemp = (tempDirectory as NSString).appendingPathComponent(String(progressFile.order))
                     workers.addOperation {
@@ -3660,6 +3854,7 @@ class BundleFileStorageService: BundleStorageService {
                                 assetPath: assetPath, expectedAsset: expectedAsset, changedAsset: descriptor,
                                 currentBundleId: currentBundleId, currentBundleDir: currentBundleDir,
                                 builtInBasePath: builtInPatchBases[assetPath],
+                                earlyPatch: earlyPatch, fileResolver: fileResolver,
                                 destinationPath: destinationPath, tempDirectory: workerTemp, progressFile: progressFile,
                                 progressHandler: { payload in
                                     progressLock.lock()
@@ -3749,7 +3944,13 @@ class BundleFileStorageService: BundleStorageService {
             }
         } catch {
             NSLog("[BundleStorage] Manifest-driven install failed: \(error.localizedDescription).")
+            earlyStaging.stop()
+            stopEarlyPatches(Array(earlyPatches.values))
             // Preserve staging for a hash-checked retry. Never trust its presence alone.
+            // Without a verified manifest it holds only copies of the running bundle.
+            if stagingIsSpeculative, fileSystem.fileExists(atPath: tmpDir) {
+                try? fileSystem.removeItem(atPath: tmpDir)
+            }
             directory.remove()
             completion(.failure(UpdateFailureError.classifying(
                 error,
