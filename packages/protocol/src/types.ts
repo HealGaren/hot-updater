@@ -14,8 +14,15 @@ export interface BundlePatchArtifact {
   patchStorageUri: string;
 }
 
+/**
+ * How a patch is made. Both are `ENDSLEY/BSDIFF43`: `bsdiff` compresses what
+ * follows the header with bzip2, `bsdiff-brotli` with Brotli. An SDK downloads
+ * the whole file when it does not know the algorithm.
+ */
+export type PatchAlgorithm = "bsdiff" | "bsdiff-brotli";
+
 export interface ChangedAssetPatch {
-  algorithm: "bsdiff";
+  algorithm: PatchAlgorithm;
   baseBundleId: string;
   baseFileHash: string;
   patchFileHash: string;
