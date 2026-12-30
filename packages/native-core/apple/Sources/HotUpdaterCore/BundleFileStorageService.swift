@@ -1010,7 +1010,7 @@ class BundleFileStorageService: BundleStorageService {
     }
 
     /// Whether `path` is a regular file that can hold the entry's bytes, told
-    /// without reading it: a changed file is rarely the size of its target.
+    /// without reading it.
     private func canHold(_ asset: ParsedManifestAsset, atPath path: String) -> Bool {
         guard let size = fileSystem.regularFileSize(atPath: path) else { return false }
         return asset.byteSize == nil || asset.byteSize == size
@@ -3315,6 +3315,22 @@ class BundleFileStorageService: BundleStorageService {
         return updatedMetadata
     }
 
+    /// An installed bundle whose files the next one may copy. Its manifest tells
+    /// which files did not change, so only those are copied. The manifest only
+    /// picks candidates: the copy's own hash decides.
+    private struct LocalBundle {
+        let directory: String
+        let manifest: ParsedBundleManifest?
+
+        func candidate(for path: String, _ asset: ParsedManifestAsset) -> String? {
+            if let listed = manifest?.assets[path],
+               listed.fileHash.caseInsensitiveCompare(asset.fileHash) != .orderedSame {
+                return nil
+            }
+            return (directory as NSString).appendingPathComponent(path)
+        }
+    }
+
     /// Stages every target file the device already has and returns the rest.
     private func stageLocalFiles(
         assets: [String: ParsedManifestAsset],
@@ -3329,6 +3345,9 @@ class BundleFileStorageService: BundleStorageService {
             }
         }
 
+        let localBundles = localDirectories.map {
+            LocalBundle(directory: $0, manifest: readManifest(in: $0).flatMap(parseBundleManifest(from:)))
+        }
         let lock = NSLock()
         var missing = Set<String>()
         var completed = 0
@@ -3351,7 +3370,7 @@ class BundleFileStorageService: BundleStorageService {
                         path: path,
                         asset: asset,
                         destination: destinations[path]!,
-                        localDirectories: localDirectories
+                        localBundles: localBundles
                     )
                     lock.lock()
                     defer { lock.unlock() }
@@ -3379,7 +3398,7 @@ class BundleFileStorageService: BundleStorageService {
         path: String,
         asset: ParsedManifestAsset,
         destination: String,
-        localDirectories: [String]
+        localBundles: [LocalBundle]
     ) throws -> Bool {
         if canHold(asset, atPath: destination),
            (try? verifyAssetBytes(atPath: destination, asset: asset)) != nil {
@@ -3388,9 +3407,8 @@ class BundleFileStorageService: BundleStorageService {
         if fileSystem.fileExists(atPath: destination) { try fileSystem.removeItem(atPath: destination) }
 
         // The cached target is only a candidate, just like the active OTA.
-        for directory in localDirectories {
-            let source = (directory as NSString).appendingPathComponent(path)
-            guard canHold(asset, atPath: source) else { continue }
+        for bundle in localBundles {
+            guard let source = bundle.candidate(for: path, asset), canHold(asset, atPath: source) else { continue }
             do {
                 // Only the copy is read: it is what the bundle will run.
                 try fileSystem.copyItem(atPath: source, toPath: destination)

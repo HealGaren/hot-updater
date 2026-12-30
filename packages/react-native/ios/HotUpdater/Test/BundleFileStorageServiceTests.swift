@@ -2500,6 +2500,49 @@ struct BundleFileStorageServiceTests {
             "cached target bytes must be verified/repaired before staging")
     }
 
+    /// A changed file is not copied, even one of its target's size.
+    @Test
+    func theRunningBundlesManifestPicksTheFilesToCopy() throws {
+        let root = try makeWorkingDirectory()
+        defer { cleanupWorkingDirectory(root) }
+        let old = ["index.ios.bundle": Data("bundle-1".utf8), "assets/same.png": Data("same".utf8)]
+        let target = old.merging(["index.ios.bundle": Data("bundle-2".utf8)]) { $1 }
+        let hashes = try target.mapValues { try #require(sha256($0, in: root)) }
+        let manifest = try makeManifestData(bundleId: "target", assets: hashes)
+        let current = try createBundleDirectory(documentsDirectory: root, bundleId: "current")
+        try FileManager.default.createDirectory(
+            at: current.appendingPathComponent("assets"), withIntermediateDirectories: true
+        )
+        for (path, bytes) in old { try bytes.write(to: current.appendingPathComponent(path)) }
+        try makeManifestData(bundleId: "current", assets: old.mapValues { try #require(sha256($0, in: root)) })
+            .write(to: current.appendingPathComponent("manifest.json"))
+        try writeMetadata(documentsDirectory: root,
+            BundleMetadata(isolationKey: testIsolationKey, stableBundleId: "current"))
+        let preferences = InMemoryPreferencesService()
+        try preferences.setItem(current.appendingPathComponent("index.ios.bundle").path, forKey: "HotUpdaterBundleURL")
+        let manifestURL = URL(string: "https://example.com/manifest.json")!
+        let bundleURL = URL(string: "https://example.com/index.ios.bundle")!
+        let downloads = MappingDownloadService(contents: [
+            manifestURL: manifest, bundleURL: target["index.ios.bundle"]!,
+        ])
+        let fileSystem = CopyRecordingFileSystemService(documentsDirectory: root)
+        let service = makeStorageService(documentsDirectory: root, fileSystem: fileSystem,
+            preferences: preferences, downloadService: downloads,
+            builtInAssetResolver: MappingBuiltInAssetResolver(contents: [:]))
+
+        let result = updateBundle(service, bundleId: "target", manifestURL: manifestURL,
+            manifestHash: try #require(sha256(manifest, in: root)),
+            assets: hashes.reduce(into: [:]) {
+                $0[$1.key] = ChangedAssetDescriptor(
+                    fileUrl: URL(string: "https://example.com/\($1.key)")!, fileHash: $1.value
+                )
+            })
+
+        #expect(result.failureError == nil)
+        #expect(downloads.requestedURLs == [manifestURL, bundleURL])
+        #expect(fileSystem.copied(from: current) == ["assets/same.png"])
+    }
+
     /// The manifest's signature covers every hash in it, so a file is judged by
     /// its bytes: matching bytes install whatever its own signature says, and
     /// other bytes never do.
@@ -5884,6 +5927,24 @@ private func applicationSupportDirectory(documentsDirectory: URL) -> URL {
 private func noBackupDirectory(documentsDirectory: URL) -> URL {
     applicationSupportDirectory(documentsDirectory: documentsDirectory)
         .appendingPathComponent(NoBackupStorage.directoryName, isDirectory: true)
+}
+
+/// Records which files of a bundle were copied.
+private final class CopyRecordingFileSystemService: TestFileSystemService {
+    private let lock = NSLock()
+    private var sources: [String] = []
+
+    func copied(from directory: URL) -> [String] {
+        lock.withLock {
+            sources.filter { $0.hasPrefix(directory.path + "/") }
+                .map { String($0.dropFirst(directory.path.count + 1)) }
+        }
+    }
+
+    override func copyItem(atPath srcPath: String, toPath dstPath: String) throws {
+        lock.withLock { sources.append(srcPath) }
+        try super.copyItem(atPath: srcPath, toPath: dstPath)
+    }
 }
 
 private final class FailingArchivePromotionFileSystemService:

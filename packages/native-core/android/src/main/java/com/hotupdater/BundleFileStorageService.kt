@@ -1264,13 +1264,31 @@ class BundleFileStorageService(
     }
 
     /**
-     * Whether [file] can hold the entry's bytes, told without reading it: a
-     * changed file is rarely the size of its target.
+     * Whether [file] can hold the entry's bytes, told without reading it.
      */
     private fun canHold(
         asset: ParsedManifestAsset,
         file: File,
     ): Boolean = file.isFile && (asset.byteSize == null || asset.byteSize == file.length())
+
+    /**
+     * An installed bundle whose files the next one may copy. Its manifest tells
+     * which files did not change, so only those are copied. The manifest only
+     * picks candidates: the copy's own hash decides.
+     */
+    private class LocalBundle(
+        private val files: Map<String, File>,
+        private val manifest: ParsedBundleManifest?,
+    ) {
+        fun candidate(
+            assetPath: String,
+            asset: ParsedManifestAsset,
+        ): File? {
+            val listed = manifest?.assets?.get(assetPath)
+            if (listed != null && !listed.fileHash.equals(asset.fileHash, ignoreCase = true)) return null
+            return files[assetPath]
+        }
+    }
 
     /**
      * [verifyAssetBytes] with its failure classified for JS.
@@ -2801,7 +2819,13 @@ class BundleFileStorageService(
     ): Set<String> {
         val entries = assets.entries.sortedBy { it.key }
         val stagingFiles = RelativePathResolver.resolveAllInside(stagingDirectory, assets.keys)
-        val sources = localDirectories.map { RelativePathResolver.resolveAllInside(it, assets.keys) }
+        val localBundles =
+            localDirectories.map { directory ->
+                LocalBundle(
+                    files = RelativePathResolver.resolveAllInside(directory, assets.keys),
+                    manifest = parseBundleManifestFromFile(File(directory, "manifest.json")),
+                )
+            }
         stagingFiles.values.mapNotNullTo(mutableSetOf()) { it.parentFile }.forEach { it.mkdirs() }
 
         val missing = ConcurrentHashMap.newKeySet<String>()
@@ -2822,7 +2846,7 @@ class BundleFileStorageService(
         builtInAssetResolver.openBatch().use {
             forEachFileInParallel(entries) { (path, asset) ->
                 val target = stagingFiles[path] ?: throw HotUpdaterException.invalidBundle()
-                if (!stageLocalFile(path, asset, target, sources.mapNotNull { it[path] })) missing += path
+                if (!stageLocalFile(path, asset, target, localBundles.mapNotNull { it.candidate(path, asset) })) missing += path
                 synchronized(progressLock) {
                     completed += 1
                     if (completed < entries.size && completed % reportEvery == 0) report()
