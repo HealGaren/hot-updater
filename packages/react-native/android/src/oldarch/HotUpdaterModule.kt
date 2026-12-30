@@ -163,6 +163,21 @@ class HotUpdaterModule internal constructor(
         return parsed
     }
 
+    /** `files` of artifact protocol v2: `{ url, compression? }` by asset path. */
+    private fun parseFiles(params: ReadableMap): Map<String, ChangedAssetDescriptor> {
+        val files = (if (params.hasKey("files") && !params.isNull("files")) params.getMap("files") else null) ?: return emptyMap()
+        val parsed = linkedMapOf<String, ChangedAssetDescriptor>()
+        val iterator = files.keySetIterator()
+        while (iterator.hasNextKey()) {
+            val path = iterator.nextKey()
+            val file = files.getMap(path) ?: continue
+            val url = (if (file.hasKey("url") && !file.isNull("url")) file.getString("url") else null) ?: continue
+            val compression = if (file.hasKey("compression") && !file.isNull("compression")) file.getString("compression") else null
+            parsed[path] = ChangedAssetDescriptor(fileUrl = url, fileHash = "", fileCompression = compression)
+        }
+        return parsed
+    }
+
     private fun parsePatch(patchMap: ReadableMap?): BsdiffPatchDescriptor? {
         if (patchMap == null) return null
         val algorithm = patchMap.getString("algorithm")
@@ -218,21 +233,20 @@ class HotUpdaterModule internal constructor(
     }
 
     /**
-     * Artifact protocol v2: the Hermes patch as the only planned asset, and
-     * the resolver that asks `filesUrl` for the files native downloads one by
-     * one; null when `filesUrl` is missing.
+     * Artifact protocol v2: the Hermes patch and the files that came with
+     * URLs as the only planned assets, and the resolver that asks `filesUrl`
+     * for the other files native downloads one by one; null when `filesUrl` is
+     * missing.
      */
     private fun parseArtifactInstall(params: ReadableMap): Pair<Map<String, ChangedAssetDescriptor>, ArtifactFileResolver?>? {
         val fileResolver = parseFileResolver(params) ?: return null
         val patchMap = if (params.hasKey("patch") && !params.isNull("patch")) params.getMap("patch") else null
         val assetPath = patchMap?.getString("assetPath")
         val patch = parsePatch(patchMap)
-        val assets =
-            if (assetPath != null && patch != null) {
-                mapOf(assetPath to ChangedAssetDescriptor(fileUrl = null, fileHash = "", patch = patch))
-            } else {
-                emptyMap()
-            }
+        val assets = parseFiles(params).toMutableMap()
+        if (assetPath != null && patch != null) {
+            assets[assetPath] = ChangedAssetDescriptor(fileUrl = null, fileHash = "", patch = patch)
+        }
         return assets to fileResolver
     }
 

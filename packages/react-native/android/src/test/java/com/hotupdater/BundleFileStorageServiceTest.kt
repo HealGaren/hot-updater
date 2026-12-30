@@ -3512,6 +3512,80 @@ class BundleFileStorageServiceTest {
         }
 
     @Test
+    fun `an update whose URLs all came with it makes no files request`() =
+        runBlocking {
+            val patchUpdate = PatchUpdate(temporaryFolder.newFolder("offered-files"))
+            val offer = FileOffer(mapOf("drawable-mdpi/a.png" to "new a", "raw/keep.xml" to "new keep"))
+
+            val result = patchUpdate.run(servedPatch = patchUpdate.patchBytes, offer = offer)
+
+            assertEquals(UpdateBundleResult(BundleDelivery.PATCH, patchFallback = false), result.getOrThrow())
+            assertEquals(emptyList<List<String>>(), offer.resolver.requests)
+            assertEquals(
+                setOf(MANIFEST_URL, PATCH_URL) + offer.changed.keys.map { OFFERED_URL + it },
+                patchUpdate.downloads.calls.toSet(),
+            )
+            assertEquals(PATCHED_CONTENT, patchUpdate.installed("index.android.bundle"))
+            offer.changed.forEach { (path, content) -> assertEquals(content, patchUpdate.installed(path)) }
+        }
+
+    @Test
+    fun `only the files that came without a usable URL are asked for`() =
+        runBlocking {
+            val changed = mapOf("a.png" to "new a", "b.png" to "new b")
+            val offers =
+                listOf(
+                    // An older server sends no URLs at all.
+                    Triple("none", FileOffer(changed, served = emptyMap()), listOf("a.png", "b.png")),
+                    Triple("one", FileOffer(changed, served = mapOf("a.png" to "new a".toByteArray())), listOf("b.png")),
+                    Triple("not-a-download", FileOffer(changed, urlOf = { "file:///data/$it" }), listOf("a.png", "b.png")),
+                )
+            offers.forEach { (name, offer, asked) ->
+                val patchUpdate = PatchUpdate(temporaryFolder.newFolder("offer-$name"))
+
+                patchUpdate.run(servedPatch = patchUpdate.patchBytes, offer = offer).getOrThrow()
+
+                assertEquals(name, listOf(asked), offer.resolver.requests)
+                changed.forEach { (path, content) -> assertEquals(name, content, patchUpdate.installed(path)) }
+            }
+        }
+
+    @Test
+    fun `a patched file's URL is asked for only when its patch cannot be used`() =
+        runBlocking {
+            val offer = FileOffer(mapOf("a.png" to "new a"))
+            val corrupt = PatchUpdate(temporaryFolder.newFolder("offer-corrupt-patch"))
+            assertEquals(
+                UpdateBundleResult(BundleDelivery.MANIFEST, patchFallback = true),
+                corrupt.run(servedPatch = "not a bsdiff patch".toByteArray(), offer = offer).getOrThrow(),
+            )
+            assertEquals(listOf(listOf("index.android.bundle")), offer.resolver.requests)
+            assertEquals(PATCHED_CONTENT, corrupt.installed("index.android.bundle"))
+
+            // A patch for another bundle is not tried, so its file joins the others.
+            val asked = FileOffer(mapOf("a.png" to "new a"), served = emptyMap())
+            val otherBase = PatchUpdate(temporaryFolder.newFolder("offer-other-base"))
+            assertEquals(
+                UpdateBundleResult(BundleDelivery.MANIFEST, patchFallback = false),
+                otherBase.run(servedPatch = otherBase.patchBytes, patchBaseBundleId = "other-bundle", offer = asked).getOrThrow(),
+            )
+            assertEquals(listOf(listOf("a.png", "index.android.bundle")), asked.resolver.requests)
+        }
+
+    @Test
+    fun `an offered file that the manifest does not vouch for is not installed`() =
+        runBlocking {
+            val changed = mapOf("a.png" to "new a")
+            for ((name, served) in mapOf("other-bytes" to "a.png", "unnamed-path" to "other.png")) {
+                val patchUpdate = PatchUpdate(temporaryFolder.newFolder(name))
+                val offer = FileOffer(changed, served = mapOf(served to "tampered".toByteArray()))
+
+                assertTrue(name, patchUpdate.run(servedPatch = patchUpdate.patchBytes, offer = offer).isFailure)
+                assertFalse(name, File(bundleStoreDir(patchUpdate.root), "target").exists())
+            }
+        }
+
+    @Test
     fun `a patch that cannot produce its file falls back to the file`() =
         runBlocking {
             val corruptPatch = PatchUpdate(temporaryFolder.newFolder("patch-fallback-corrupt"))
@@ -3778,6 +3852,8 @@ class BundleFileStorageServiceTest {
         private val preferences = InMemoryPreferencesService()
         lateinit var downloads: BinaryMappingDownloadService
 
+        fun installed(path: String): String = File(bundleStoreDir(root), "target/$path").readText()
+
         init {
             val base = createBundleDir(root, "base-bundle")
             val baseFile = writeFile(base, "index.android.bundle", BASE_CONTENT)
@@ -3792,15 +3868,21 @@ class BundleFileStorageServiceTest {
         suspend fun run(
             servedPatch: ByteArray?,
             patchBaseBundleId: String = "base-bundle",
+            offer: FileOffer? = null,
         ): Result<UpdateBundleResult> {
             val targetHash = sha256(root, PATCHED_CONTENT)
-            val manifest = manifestJson("target", mapOf("index.android.bundle" to targetHash))
+            val changed = offer?.changed.orEmpty()
+            val manifest =
+                manifestJson("target", mapOf("index.android.bundle" to targetHash) + changed.mapValues { sha256(root, it.value) })
             downloads =
                 BinaryMappingDownloadService(
                     buildMap {
                         put(MANIFEST_URL, manifest.toByteArray())
                         put(BUNDLE_URL, PATCHED_CONTENT.toByteArray())
                         servedPatch?.let { put(PATCH_URL, it) }
+                        put(ASKED_URL + "index.android.bundle", PATCHED_CONTENT.toByteArray())
+                        changed.forEach { (path, content) -> put(ASKED_URL + path, content.toByteArray()) }
+                        offer?.served?.forEach { (path, bytes) -> put(OFFERED_URL + path, bytes) }
                     },
                     failures = if (servedPatch == null) mapOf(PATCH_URL to HttpStatusException(404, "Not Found")) else emptyMap(),
                 )
@@ -3813,8 +3895,8 @@ class BundleFileStorageServiceTest {
                 )
             val descriptor =
                 ChangedAssetDescriptor(
-                    fileUrl = BUNDLE_URL,
-                    fileHash = targetHash,
+                    fileUrl = BUNDLE_URL.takeIf { offer == null },
+                    fileHash = if (offer == null) targetHash else "",
                     patch =
                         BsdiffPatchDescriptor(
                             algorithm = "bsdiff",
@@ -3825,9 +3907,28 @@ class BundleFileStorageServiceTest {
                         ),
                 )
             return runCatching {
-                service.updateBundle("target", MANIFEST_URL, sha256(root, manifest), mapOf("index.android.bundle" to descriptor)) {}
+                service.updateBundle(
+                    bundleId = "target",
+                    manifestUrl = MANIFEST_URL,
+                    manifestFileHash = sha256(root, manifest),
+                    assets = mapOf("index.android.bundle" to descriptor) + offer?.assets.orEmpty(),
+                    fileResolver = offer?.resolver,
+                ) {}
             }
         }
+    }
+
+    /**
+     * An artifact protocol v2 response for a Bundle whose [changed] files,
+     * contents by path, differ beside the patched one, with URLs for [served].
+     */
+    private class FileOffer(
+        val changed: Map<String, String>,
+        val served: Map<String, ByteArray> = changed.mapValues { it.value.toByteArray() },
+        urlOf: (String) -> String = { OFFERED_URL + it },
+    ) {
+        val resolver = RecordingArtifactFileResolver { ASKED_URL + it }
+        val assets = served.keys.associateWith { ChangedAssetDescriptor(fileUrl = urlOf(it), fileHash = "") }
     }
 
     /**
@@ -5086,6 +5187,8 @@ class BundleFileStorageServiceTest {
         private const val BUNDLE_CONTENT = "bundle"
         private const val RETRIED_BUNDLE_CONTENT = "retried-bundle"
         private const val PATCH_URL = "https://example.com/index.android.bundle.bsdiff"
+        private const val OFFERED_URL = "https://cdn.example.com/offered/"
+        private const val ASKED_URL = "https://cdn.example.com/asked/"
 
         // The base and output of BsdiffPatchTest.BSDIFF_PATCH_FIXTURE_BASE64.
         private const val BASE_CONTENT = "console.log(\"base bundle\");\n"

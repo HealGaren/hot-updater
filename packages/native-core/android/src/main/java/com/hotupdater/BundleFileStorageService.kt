@@ -2361,20 +2361,21 @@ class BundleFileStorageService(
                 }
             for (path in paths) {
                 val file = files[path] ?: throw HotUpdaterException.invalidBundle()
-                val url =
-                    try {
-                        URL(file.url)
-                    } catch (error: java.net.MalformedURLException) {
-                        throw HotUpdaterException.invalidFileUrl(path, file.url, UpdateFailureResource.FILE)
-                    }
-                // java.net.URL also takes file: URLs and a hostless "https://"; a download needs neither.
-                if (url.protocol.lowercase() !in setOf("http", "https") || url.host.isNullOrEmpty()) {
+                if (!isDownloadUrl(file.url)) {
                     throw HotUpdaterException.invalidFileUrl(path, file.url, UpdateFailureResource.FILE)
                 }
                 downloads[path] = downloads.getValue(path).copy(fileUrl = file.url, fileCompression = file.compression)
             }
         }
     }
+
+    /** java.net.URL also takes file: URLs and a hostless "https://"; a download needs neither. */
+    private fun isDownloadUrl(value: String): Boolean =
+        try {
+            URL(value).let { it.protocol.lowercase() in setOf("http", "https") && !it.host.isNullOrEmpty() }
+        } catch (error: java.net.MalformedURLException) {
+            false
+        }
 
     /** The rejection for a download that returned [error]. */
     private fun downloadError(error: Exception): HotUpdaterException =
@@ -2394,6 +2395,7 @@ class BundleFileStorageService(
         currentBundleId: String?,
         activeBundleDir: File?,
         builtInBaseFile: File?,
+        fileResolver: ArtifactFileResolver?,
         targetFile: File,
         tempDir: File,
         progressFile: DiffProgressFileSnapshot,
@@ -2442,6 +2444,13 @@ class BundleFileStorageService(
             return FileDelivery.PATCHED
         }
 
+        // The plan left this file's URL out because it has a patch.
+        val changedAsset =
+            if (changedAsset.fileUrl == null && fileResolver != null) {
+                mutableMapOf(assetPath to changedAsset).also { resolveFileUrls(fileResolver, it) }.getValue(assetPath)
+            } else {
+                changedAsset
+            }
         val changedAssetFileUrl =
             changedAsset.fileUrl
                 ?: run {
@@ -2874,7 +2883,7 @@ class BundleFileStorageService(
                         // Reuse never bypasses the complete artifact contract.
                         if (manifest.assets.keys != changedAssets.keys) throw HotUpdaterException.invalidBundle()
                     } else if (!manifest.assets.keys.containsAll(changedAssets.keys)) {
-                        // In v2, `assets` holds only the Hermes patch.
+                        // In v2, `assets` holds only the Hermes patch and the few files that came with URLs.
                         throw HotUpdaterException.invalidBundle()
                     }
                     manifest.assets.forEach { (path, asset) ->
@@ -2893,17 +2902,20 @@ class BundleFileStorageService(
                     }
                     manifest
                 }
-            // In v2, the manifest names every file; URLs come once the install
-            // knows which files it downloads.
+            // In v2, the manifest names every file; the URLs that did not come
+            // with the response do once the install knows which files it downloads.
             val plannedAssets =
                 if (fileResolver == null) {
                     changedAssets
                 } else {
                     targetManifest.assets.mapValues { (path, asset) ->
+                        val offered = changedAssets[path]
+                        val fileUrl = offered?.fileUrl?.takeIf(::isDownloadUrl)
                         ChangedAssetDescriptor(
-                            fileUrl = null,
+                            fileUrl = fileUrl,
                             fileHash = asset.fileHash,
-                            patch = changedAssets[path]?.patch,
+                            fileCompression = offered?.fileCompression?.takeIf { fileUrl != null },
+                            patch = offered?.patch,
                         )
                     }
                 }
@@ -2992,7 +3004,16 @@ class BundleFileStorageService(
                 } else {
                     if (fileResolver != null) {
                         updateStep(UpdateFailureStage.DOWNLOAD, UpdateFailureResource.FILE) {
-                            resolveFileUrls(fileResolver, downloads)
+                            // A file with a patch to try asks for its URL only
+                            // when the patch fails.
+                            val unresolved =
+                                downloads
+                                    .filterValues { asset ->
+                                        asset.fileUrl == null &&
+                                            asset.patch?.let { isPatchForRunningBundle(it, currentBundleId) } != true
+                                    }.toMutableMap()
+                            resolveFileUrls(fileResolver, unresolved)
+                            downloads += unresolved
                         }
                     }
                     installAttempt?.plan(downloads.keys)
@@ -3018,6 +3039,7 @@ class BundleFileStorageService(
                                                     currentBundleId = currentBundleId,
                                                     activeBundleDir = activeBundleDir,
                                                     builtInBaseFile = builtInPatchBases[path],
+                                                    fileResolver = fileResolver,
                                                     targetFile =
                                                         RelativePathResolver.resolveInside(tmpDir, path)
                                                             ?: throw HotUpdaterException.invalidBundle(),

@@ -742,6 +742,35 @@ class NativeUpdateCheckerTest {
         }
 
     @Test
+    fun `an artifact protocol v2 update stages the URLs its response already has`() =
+        runBlocking {
+            val state = FakeState()
+            val icon = "https://cdn.example.com/files/icon.png.br"
+            val sound = "https://cdn.example.com/files/sound.mp3"
+            val v2 =
+                """
+                {"artifactProtocolVersion":2,"manifestUrl":"https://cdn.example.com/b/manifest.json",
+                 "manifestFileHash":"sig:manifest","files":{
+                  "assets/icon.png":{"compression":"br","url":"$icon"},
+                  "assets/sound.mp3":{"compression":null,"url":"$sound"},
+                  "assets/no-url.png":{"compression":"br"},
+                  "assets/other-compression.png":{"compression":"zstd","url":"$icon"},
+                  "assets/not-an-object.png":"$icon"}}
+                """.trimIndent()
+            val catalogRoutes = routes(minorCatalog())
+            val transport = FakeTransport { if (it.url == ARTIFACT_V2_URL) ok(v2) else catalogRoutes(it) }
+
+            assertTrue(NativeUpdateChecker(state, transport).checkForUpdate(OPTIONS)!!.updateBundle())
+
+            val assets = state.staged.await().assets!!
+            assertEquals(setOf("assets/icon.png", "assets/sound.mp3"), assets.keys)
+            assertEquals(icon, assets.getValue("assets/icon.png").fileUrl)
+            assertEquals("br", assets.getValue("assets/icon.png").fileCompression)
+            assertEquals(sound, assets.getValue("assets/sound.mp3").fileUrl)
+            assertEquals(null, assets.getValue("assets/sound.mp3").fileCompression)
+        }
+
+    @Test
     fun `an artifact protocol v2 error other than 404 does not fall back to v1`() =
         runBlocking {
             val state = FakeState()

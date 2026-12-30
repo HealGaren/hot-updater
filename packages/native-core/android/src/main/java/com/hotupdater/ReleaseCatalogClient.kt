@@ -9,8 +9,9 @@ import java.util.Locale
 /**
  * How native downloads a Bundle, as httpClient.ts resolves it, its assets
  * parsed like the host's `updateBundle`. In artifact protocol v1,
- * [assets] holds a URL for every file. In v2, it holds only the Hermes patch,
- * and the staging asks [filesUrl] for the URLs of the files it downloads.
+ * [assets] holds a URL for every file. In v2, it holds only the Hermes patch
+ * and the few files that came with URLs, and the staging asks [filesUrl] for
+ * the URLs of the other files it downloads.
  */
 internal class ResolvedArtifact(
     val manifestUrl: String,
@@ -124,6 +125,26 @@ internal class ReleaseCatalogClient(
         return parseArtifact(response.body ?: throw InvalidUpdateResponseException("Received an empty artifact response"))
     }
 
+    /** `readInlineFiles` of httpClient.ts: a file with no usable URL is left for the files request. */
+    private fun parseInlineFiles(
+        files: JSONObject?,
+        patched: Set<String>,
+    ): Map<String, ChangedAssetDescriptor> =
+        files
+            ?.keys()
+            ?.asSequence()
+            .orEmpty()
+            .filter { it !in patched }
+            .mapNotNull { path ->
+                val file = files?.opt(path) as? JSONObject ?: return@mapNotNull null
+                val compression = file.opt("compression").takeIf { it != JSONObject.NULL }
+                val url = file.opt("url") as? String
+                if (url == null || (compression != null && compression != "br") || runCatching { requireArtifactUrl(url) }.isFailure) {
+                    return@mapNotNull null
+                }
+                path to ChangedAssetDescriptor(fileUrl = url, fileHash = "", fileCompression = compression as String?)
+            }.toMap()
+
     /** `requireArtifactProtocolV2` of httpClient.ts; the patch becomes its asset's only entry. */
     private fun parseArtifactV2(
         body: String,
@@ -165,6 +186,7 @@ internal class ReleaseCatalogClient(
                 assets[patchObject.getString("assetPath")] = ChangedAssetDescriptor(fileUrl = null, fileHash = "", patch = it)
             }
         }
+        assets += parseInlineFiles(info.opt("files") as? JSONObject, assets.keys)
         return ResolvedArtifact(
             manifestUrl = manifestUrl,
             manifestFileHash = manifestFileHash,
