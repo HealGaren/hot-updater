@@ -1,5 +1,6 @@
 import {
   ARTIFACT_FILES_REQUEST_LIMIT,
+  ARTIFACT_INLINE_FILES_LIMIT,
   type Bundle,
 } from "@hot-updater/protocol";
 import { describe, expect, it, vi } from "vitest";
@@ -160,6 +161,134 @@ describe("resolveManifestArtifactsV2", () => {
     });
 
     expect(info?.patch).toBeUndefined();
+  });
+
+  describe("files that changed beside the patch", () => {
+    const CURRENT_MANIFEST_URI = `s3://bucket/bundles/${CURRENT_ID}/manifest.json`;
+    const icon = (index: number) => `drawable-mdpi/icon${index}.png`;
+
+    /** The device's Bundle is the target without `changed` and `added`. */
+    const resolveFrom = async ({
+      added = [],
+      changed = [],
+      currentText,
+      failsOn,
+      hasPatch = true,
+    }: {
+      added?: number[];
+      changed?: number[];
+      currentText?: string | null | Error;
+      failsOn?: number;
+      hasPatch?: boolean;
+    }) => {
+      const { resolveFileUrl, targetBundle } = setup();
+      if (failsOn !== undefined) {
+        const resolve = resolveFileUrl.getMockImplementation()!;
+        resolveFileUrl.mockImplementation(async (uri) => {
+          if (uri?.includes(hash(failsOn))) throw new Error("no signature");
+          return resolve(uri);
+        });
+      }
+      const assets: Record<string, { fileHash: string }> = {
+        ...targetManifest.assets,
+        "index.android.bundle": { fileHash: "current-hash" },
+        "removed.png": { fileHash: "removed" },
+      };
+      for (const index of changed) assets[icon(index)] = { fileHash: "old" };
+      for (const index of added) delete assets[icon(index)];
+      const readStorageText = vi.fn(async (uri: string) => {
+        if (uri === TARGET_MANIFEST_URI) return JSON.stringify(targetManifest);
+        if (uri !== CURRENT_MANIFEST_URI) return null;
+        if (currentText instanceof Error) throw currentText;
+        return currentText === undefined
+          ? JSON.stringify({ assets, bundleId: CURRENT_ID })
+          : currentText;
+      });
+      const info = await resolveManifestArtifactsV2({
+        currentBundle: createBundle(CURRENT_ID),
+        readStorageText,
+        resolveFileUrl,
+        targetBundle: hasPatch
+          ? targetBundle
+          : { ...targetBundle, patches: [] },
+      });
+      return { info, readStorageText };
+    };
+
+    it("come with their URLs, without the patched file or a removed one", async () => {
+      const { info } = await resolveFrom({ added: [9], changed: [7] });
+
+      expect(info?.patch?.assetPath).toBe("index.android.bundle");
+      expect(info?.files).toEqual({
+        [icon(7)]: {
+          url: `https://download.test/${encodeURIComponent(`s3://bucket/assets/sha256/00/${hash(7)}.png`)}`,
+        },
+        [icon(9)]: {
+          url: `https://download.test/${encodeURIComponent(`s3://bucket/assets/sha256/00/${hash(9)}.png`)}`,
+        },
+      });
+    });
+
+    it("are the URLs the files request gives", async () => {
+      const { info } = await resolveFrom({ changed: [1, 2] });
+      const { readStorageText, resolveFileUrl, targetBundle } = setup();
+
+      await expect(
+        resolveManifestArtifactFiles({
+          paths: [icon(1), icon(2)],
+          readStorageText,
+          resolveFileUrl,
+          targetBundle,
+        }),
+      ).resolves.toEqual({ files: info?.files });
+    });
+
+    it(`come only up to ${ARTIFACT_INLINE_FILES_LIMIT} at once`, async () => {
+      const indexes = (length: number) =>
+        Array.from({ length }, (_, index) => index);
+
+      const most = await resolveFrom({
+        changed: indexes(ARTIFACT_INLINE_FILES_LIMIT),
+      });
+      expect(Object.keys(most.info?.files ?? {})).toHaveLength(
+        ARTIFACT_INLINE_FILES_LIMIT,
+      );
+      const over = await resolveFrom({
+        changed: indexes(ARTIFACT_INLINE_FILES_LIMIT + 1),
+      });
+      expect(over.info?.patch).toBeDefined();
+      expect(over.info).not.toHaveProperty("files");
+    });
+
+    it.each([
+      ["nothing else changed", {}],
+      ["the current manifest is gone", { changed: [1], currentText: null }],
+      [
+        "the current manifest is unreadable",
+        { changed: [1], currentText: "{" },
+      ],
+      [
+        "reading the current manifest fails",
+        { changed: [1], currentText: new Error("storage") },
+      ],
+      ["one URL cannot be signed", { changed: [1, 2], failsOn: 2 }],
+    ])("are left out when %s", async (_, options) => {
+      const { info } = await resolveFrom(options);
+
+      expect(info?.manifestUrl).toBeTruthy();
+      expect(info?.patch).toBeDefined();
+      expect(info).not.toHaveProperty("files");
+    });
+
+    it("cost a device without a patch no read of its manifest", async () => {
+      const { info, readStorageText } = await resolveFrom({
+        changed: [1],
+        hasPatch: false,
+      });
+
+      expect(info).not.toHaveProperty("files");
+      expect(readStorageText).toHaveBeenCalledOnce();
+    });
   });
 });
 

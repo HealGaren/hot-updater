@@ -53,6 +53,12 @@ export const ARTIFACT_FILES_PROTOCOL_VERSION = 2 as const;
 /** Paths one artifact files request may resolve; a device splits more. */
 export const ARTIFACT_FILES_REQUEST_LIMIT = 100;
 
+/**
+ * The most file URLs an artifact protocol v2 response carries, so its size and
+ * signing stay bounded. An update that changes more files has none in it.
+ */
+export const ARTIFACT_INLINE_FILES_LIMIT = 16;
+
 export interface Bundle {
   /**
    * The unique identifier for the bundle. uuidv7
@@ -129,6 +135,14 @@ export interface ArtifactInfoV2 {
   archiveUrl?: string;
   /** The Hermes bytecode patch from the device's current Bundle, if smaller than its file. */
   patch?: ChangedAssetPatch & { assetPath: string };
+  /**
+   * Download URLs, by manifest asset path, for the files that differ from the
+   * device's current Bundle besides the patched one. A hint that saves the
+   * files request: the verified manifest still decides what is installed, and
+   * a device asks for every file it has no URL for. Absent when there are none
+   * or more than {@link ARTIFACT_INLINE_FILES_LIMIT}.
+   */
+  files?: Record<string, ArtifactAssetFile>;
 }
 
 /** The request body of `POST /artifacts/v2/:bundleId/files`. */

@@ -8,6 +8,7 @@ import {
 import {
   ARTIFACT_FILES_PROTOCOL_VERSION,
   ARTIFACT_FILES_REQUEST_LIMIT,
+  ARTIFACT_INLINE_FILES_LIMIT,
   ARTIFACT_PROTOCOL_VERSION,
   getAssetBaseStorageUri,
   getBundlePatch,
@@ -451,11 +452,62 @@ async function loadTargetPlan({
   };
 }
 
+async function resolvePlannedFiles(
+  assets: readonly PlannedAsset[],
+  resolveFileUrl: ResolveFileUrl,
+): Promise<Record<string, ArtifactAssetFile> | null> {
+  const files = await Promise.all(
+    assets.map(async ({ assetPath, file: { compression, storageUri } }) => {
+      const url = await resolveFileUrl(storageUri);
+      if (!url) return null;
+      return [
+        assetPath,
+        { url, ...(compression ? { compression } : {}) },
+      ] as const;
+    }),
+  );
+  if (files.some((file) => file === null)) return null;
+  return Object.fromEntries(
+    files.filter((file): file is NonNullable<typeof file> => file !== null),
+  );
+}
+
+/**
+ * URLs for the files besides the patched one that the target changed or added
+ * since `currentManifest`, or null when there are none, too many, or no way to
+ * tell. Optional: the device asks for any file it has no URL for.
+ */
+async function resolveInlineFiles(
+  plan: ManifestArtifactPlan,
+  currentManifest: BundleManifest | null,
+  resolveFileUrl: ResolveFileUrl,
+): Promise<Record<string, ArtifactAssetFile> | null> {
+  if (!currentManifest) return null;
+  const changed = plan.assets.filter(
+    ({ assetPath, fileHash, patch }) =>
+      patch === null &&
+      (!Object.hasOwn(currentManifest.assets, assetPath) ||
+        currentManifest.assets[assetPath]!.fileHash !== fileHash),
+  );
+  if (changed.length === 0 || changed.length > ARTIFACT_INLINE_FILES_LIMIT) {
+    return null;
+  }
+  try {
+    return await resolvePlannedFiles(changed, resolveFileUrl);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Artifact protocol v2: the manifest, the archive, and the one Hermes patch,
- * but no URL per file. A device asks {@link resolveManifestArtifactFiles}
- * for the files it downloads one by one, so signing and the response stay
- * the same size however many files the Bundle has.
+ * with URLs only for the few files that changed beside that patch. A device
+ * asks {@link resolveManifestArtifactFiles} for any other file it downloads
+ * one by one, so signing and the response stay bounded however many files the
+ * Bundle has.
+ *
+ * The current manifest is read only for a device a patch exists for, alongside
+ * the target's: any other device most likely takes the archive.
  */
 export async function resolveManifestArtifactsV2({
   currentBundle,
@@ -468,11 +520,18 @@ export async function resolveManifestArtifactsV2({
   readStorageText: ReadStorageText;
   targetBundle: Bundle;
 }): Promise<ArtifactInfoV2 | null> {
-  const target = await loadTargetPlan({
-    currentBundle,
-    readStorageText,
-    targetBundle,
-  });
+  const currentManifestUri =
+    currentBundle && getBundlePatch(targetBundle, currentBundle.id)
+      ? getManifestStorageUri(currentBundle)
+      : null;
+  const [target, currentManifest] = await Promise.all([
+    loadTargetPlan({ currentBundle, readStorageText, targetBundle }),
+    currentManifestUri
+      ? fetchBundleManifest(currentManifestUri, readStorageText).catch(
+          () => null,
+        )
+      : null,
+  ]);
   if (!target) return null;
   const manifestUrl = await resolveFileUrl(target.manifestStorageUri);
   if (!manifestUrl) return null;
@@ -528,12 +587,17 @@ export async function resolveManifestArtifactsV2({
     }
   }
 
+  const files = patch
+    ? await resolveInlineFiles(target.plan, currentManifest, resolveFileUrl)
+    : null;
+
   return {
     artifactProtocolVersion: ARTIFACT_FILES_PROTOCOL_VERSION,
     manifestFileHash: target.manifestFileHash,
     manifestUrl,
     ...(archiveUrl ? { archiveUrl } : {}),
     ...(patch ? { patch } : {}),
+    ...(files ? { files } : {}),
   };
 }
 
@@ -573,19 +637,9 @@ export async function resolveManifestArtifactFiles({
   const requested = paths.map((path) => planned.get(path));
   if (requested.some((asset) => asset === undefined)) return null;
 
-  const files = await Promise.all(
-    requested.map(async (asset) => {
-      const url = await resolveFileUrl(asset!.file.storageUri);
-      if (!url) return null;
-      const file: ArtifactAssetFile = { url };
-      if (asset!.file.compression) file.compression = asset!.file.compression;
-      return [asset!.assetPath, file] as const;
-    }),
+  const files = await resolvePlannedFiles(
+    requested.filter((asset) => asset !== undefined),
+    resolveFileUrl,
   );
-  if (files.some((file) => file === null)) return null;
-  return {
-    files: Object.fromEntries(
-      files.filter((file): file is NonNullable<typeof file> => file !== null),
-    ),
-  };
+  return files === null ? null : { files };
 }
