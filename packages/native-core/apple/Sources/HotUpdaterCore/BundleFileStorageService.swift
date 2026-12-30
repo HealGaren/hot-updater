@@ -9,9 +9,22 @@ private let bundleStorageLog = OSLog(
     category: "BundleStorage"
 )
 
-func hotUpdaterApplyBsdiffPatch(patchPath: String, basePath: String, outputPath: String) -> Bool {
+/// The patches this SDK can apply, by the `algorithm` the server names. Both are
+/// `ENDSLEY/BSDIFF43` and differ in how the blocks after the header are compressed.
+enum BsdiffPatchAlgorithm: String {
+    case bzip2 = "bsdiff"
+    case brotli = "bsdiff-brotli"
+}
+
+func hotUpdaterApplyBsdiffPatch(
+    patchPath: String,
+    basePath: String,
+    outputPath: String,
+    algorithm: BsdiffPatchAlgorithm = .bzip2
+) -> Bool {
     var error: UnsafePointer<CChar>?
-    let applied = HotUpdaterApplyPatch(patchPath, basePath, outputPath, &error)
+    let apply = algorithm == .brotli ? HotUpdaterApplyBrotliPatch : HotUpdaterApplyPatch
+    let applied = apply(patchPath, basePath, outputPath, &error)
     if applied == 0, let error {
         NSLog("[BundleStorage] Failed to apply bsdiff patch: %@", String(cString: error))
     }
@@ -736,7 +749,7 @@ class BundleFileStorageService: BundleStorageService {
         _ patch: BsdiffPatchDescriptor,
         currentBundleId: String?
     ) -> Bool {
-        guard patch.algorithm == "bsdiff" else { return false }
+        guard BsdiffPatchAlgorithm(rawValue: patch.algorithm) != nil else { return false }
         if let currentBundleId {
             return currentBundleId == patch.baseBundleId
         }
@@ -825,6 +838,7 @@ class BundleFileStorageService: BundleStorageService {
         progressHandler: @escaping (UpdateProgressPayload) -> Void
     ) -> Bool {
         guard let patch = changedAsset.patch,
+              let algorithm = BsdiffPatchAlgorithm(rawValue: patch.algorithm),
               isPatchForRunningBundle(patch, currentBundleId: currentBundleId)
         else {
             return false
@@ -920,7 +934,8 @@ class BundleFileStorageService: BundleStorageService {
             let applied = hotUpdaterApplyBsdiffPatch(
                 patchPath: patchPath,
                 basePath: sourcePath,
-                outputPath: destinationPath
+                outputPath: destinationPath,
+                algorithm: algorithm
             )
             guard applied else {
                 resetDiffProgressFile(
