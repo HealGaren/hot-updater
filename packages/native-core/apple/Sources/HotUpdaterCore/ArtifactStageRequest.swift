@@ -152,9 +152,9 @@ struct ArtifactStageRequest {
         ))
     }
 
-    /// Artifact protocol v2: the Hermes patch as the only planned asset, and
-    /// the resolver that asks `filesUrl` for the files native downloads one
-    /// by one.
+    /// Artifact protocol v2: the Hermes patch and the few files whose URLs the
+    /// response already has, and the resolver that asks `filesUrl` for the
+    /// other files native downloads one by one.
     private static func parseArtifactInstall(_ data: [AnyHashable: Any],
                                              onFilesResponse: ((Int, String?) -> Void)?,
                                              rejecter reject: Reject) -> StagePlan? {
@@ -175,6 +175,21 @@ struct ArtifactStageRequest {
                 fileHash: "",
                 fileCompression: nil,
                 patch: patch
+            )
+        }
+        // A file with no usable URL is left for the files request.
+        for (path, file) in data["files"] as? [String: Any] ?? [:] where assets[path] == nil {
+            guard let file = file as? [String: Any],
+                  let url = (file["url"] as? String).flatMap({ URL(string: $0) }),
+                  ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                  url.host?.isEmpty == false else { continue }
+            let compression = file["compression"].flatMap { $0 is NSNull ? nil : $0 }
+            guard compression == nil || compression as? String == "br" else { continue }
+            assets[path] = ChangedAssetDescriptor(
+                fileUrl: url,
+                fileHash: "",
+                fileCompression: compression as? String,
+                patch: nil
             )
         }
         return (assets, fileResolver)

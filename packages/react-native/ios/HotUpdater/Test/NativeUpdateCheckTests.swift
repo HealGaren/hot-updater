@@ -742,7 +742,8 @@ struct NativeUpdateCheckTests {
         {"artifactProtocolVersion":2,"manifestUrl":"https://cdn.example.com/manifest.json",\
         "manifestFileHash":"sha256:manifest","archiveUrl":"https://cdn.example.com/bundle.zip",\
         "patch":{"assetPath":"index.ios.bundle","patchUrl":"https://cdn.example.com/index.patch",\
-        "patchFileHash":"sha256:patch","baseBundleId":"\(builtInBundleId)","baseFileHash":"sha256:base"}}
+        "patchFileHash":"sha256:patch","baseBundleId":"\(builtInBundleId)","baseFileHash":"sha256:base"},\
+        "files":{"assets/icon.png":{"compression":"br","url":"https://cdn.example.com/icon.png.br"}}}
         """
         let transport = FakeUpdateTransport(artifactV2: { _ in
             NativeUpdateResponse(status: 200, headers: [:], body: body)
@@ -762,6 +763,8 @@ struct NativeUpdateCheckTests {
         #expect(patch["assetPath"] as? String == "index.ios.bundle")
         #expect(patch["patchUrl"] as? String == "https://cdn.example.com/index.patch")
         #expect(patch["patchFileHash"] as? String == "sha256:patch")
+        let files = try #require(params["files"] as? [String: [String: String]])
+        #expect(files == ["assets/icon.png": ["compression": "br", "url": "https://cdn.example.com/icon.png.br"]])
     }
 
     @Test

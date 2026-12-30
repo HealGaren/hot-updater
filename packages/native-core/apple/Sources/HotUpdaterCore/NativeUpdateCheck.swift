@@ -1217,6 +1217,9 @@ final class NativeUpdateChecker {
                 if let patch = artifact.patch {
                     params["patch"] = patch
                 }
+                if let files = artifact.files {
+                    params["files"] = files
+                }
             } else {
                 params["assets"] = artifact.assets
             }
@@ -1555,8 +1558,9 @@ final class NativeUpdateChecker {
 
     /// How native downloads a Bundle, as httpClient.ts resolves it. In
     /// artifact protocol v1, `assets` holds a URL for every file. In v2,
-    /// `patch` is the Hermes patch with its `assetPath`, and the staging asks
-    /// `filesUrl` for the URLs of the files it downloads.
+    /// `patch` is the Hermes patch with its `assetPath`, `files` holds the URLs
+    /// the response already has, and the staging asks `filesUrl` for the URLs
+    /// of the other files it downloads.
     private struct Artifact {
         let assets: [String: Any]
         let manifestUrl: String
@@ -1564,6 +1568,7 @@ final class NativeUpdateChecker {
         let archiveUrl: String?
         let filesUrl: String?
         var patch: [String: Any]? = nil
+        var files: [String: Any]? = nil
     }
 
     private func resolveArtifact(
@@ -1603,7 +1608,8 @@ final class NativeUpdateChecker {
             manifestFileHash: info["manifestFileHash"] as! String,
             archiveUrl: (info["archiveUrl"] as? String).flatMap { $0.isEmpty ? nil : $0 },
             filesUrl: "\(baseURL)/artifacts/v2/\(target)/files",
-            patch: info["patch"] as? [String: Any]
+            patch: info["patch"] as? [String: Any],
+            files: info["files"] as? [String: Any]
         )
     }
 

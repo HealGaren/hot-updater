@@ -2817,6 +2817,7 @@ class BundleFileStorageService: BundleStorageService {
         currentBundleId: String?,
         currentBundleDir: String?,
         builtInBasePath: String?,
+        fileResolver: ArtifactFileResolver?,
         destinationPath: String,
         tempDirectory: String,
         progressFile: UpdateProgressPayload.DiffProgressFileSnapshot,
@@ -2861,6 +2862,16 @@ class BundleFileStorageService: BundleStorageService {
                 files: diffFiles
             )
             return .patched
+        }
+
+        // The plan left this file's URL out because it has a patch.
+        var changedAsset = changedAsset
+        if changedAsset.fileUrl == nil, let fileResolver {
+            var unresolved = [assetPath: changedAsset]
+            try UpdateFailureError.during(.transfer, resource: .file) {
+                try resolveFileUrls(fileResolver: fileResolver, downloads: &unresolved)
+            }
+            changedAsset = unresolved[assetPath] ?? changedAsset
         }
 
         guard let changedAssetFileUrl = changedAsset.fileUrl else {
@@ -3393,7 +3404,8 @@ class BundleFileStorageService: BundleStorageService {
                     throw BundleStorageError.invalidBundle
                 }
             } else {
-                // In v2, `assets` holds only the Hermes patch.
+                // In v2, `assets` holds only the Hermes patch and the files
+                // whose URLs came with it.
                 guard Set(changedAssets.keys).isSubset(of: Set(targetManifest.assets.keys)) else {
                     throw BundleStorageError.invalidBundle
                 }
@@ -3416,14 +3428,16 @@ class BundleFileStorageService: BundleStorageService {
                 }
                 _ = try FileUtilities.fileURL(for: path, destinationRoot: tmpDir)
             }
-            // In v2, the manifest names every file; URLs come once the install
-            // knows which files it downloads.
+            // In v2, the manifest names every file. The URLs that did not come
+            // with the update are asked for once the install knows which files
+            // it downloads. The hash is always the verified manifest's.
             let plannedAssets: [String: ChangedAssetDescriptor] = fileResolver == nil
                 ? changedAssets
                 : targetManifest.assets.reduce(into: [:]) { planned, entry in
                     planned[entry.key] = ChangedAssetDescriptor(
-                        fileUrl: nil,
+                        fileUrl: changedAssets[entry.key]?.fileUrl,
                         fileHash: entry.value.fileHash,
+                        fileCompression: changedAssets[entry.key]?.fileCompression,
                         patch: changedAssets[entry.key]?.patch
                     )
                 }
@@ -3527,7 +3541,15 @@ class BundleFileStorageService: BundleStorageService {
                     self.installs.setPhase(.downloading)
                     failurePhase = .transfer
                     failureResource = .file
-                    try resolveFileUrls(fileResolver: fileResolver, downloads: &downloads)
+                    // A file with a patch to try asks for its URL only when the
+                    // patch fails.
+                    var unresolved = downloads.filter { _, asset in
+                        asset.fileUrl == nil && asset.patch.map {
+                            isPatchForRunningBundle($0, currentBundleId: currentBundleId)
+                        } != true
+                    }
+                    try resolveFileUrls(fileResolver: fileResolver, downloads: &unresolved)
+                    downloads.merge(unresolved) { _, resolved in resolved }
                     failurePhase = .storage
                     failureResource = nil
                 }
@@ -3555,7 +3577,7 @@ class BundleFileStorageService: BundleStorageService {
                             let outcome = try self.downloadManifestAsset(
                                 assetPath: assetPath, expectedAsset: expectedAsset, changedAsset: descriptor,
                                 currentBundleId: currentBundleId, currentBundleDir: currentBundleDir,
-                                builtInBasePath: builtInPatchBases[assetPath],
+                                builtInBasePath: builtInPatchBases[assetPath], fileResolver: fileResolver,
                                 destinationPath: destinationPath, tempDirectory: workerTemp, progressFile: progressFile,
                                 progressHandler: { payload in
                                     progressLock.lock()

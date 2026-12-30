@@ -1125,6 +1125,9 @@ RCT_EXPORT_MODULE();
     if (params.patch()) {
         paramDict[@"patch"] = params.patch();
     }
+    if (params.files()) {
+        paramDict[@"files"] = params.files();
+    }
     if (params.filesUrl()) {
         paramDict[@"filesUrl"] = params.filesUrl();
     }

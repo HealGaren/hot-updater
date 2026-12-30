@@ -2756,6 +2756,162 @@ struct BundleFileStorageServiceTests {
     }
 
     @Test
+    func artifactProtocolV2AsksOnlyForTheFilesThatCameWithoutURLs() throws {
+        let root = try makeWorkingDirectory()
+        defer { cleanupWorkingDirectory(root) }
+        let files = [
+            "index.ios.bundle": Data("bundle".utf8),
+            "assets/given.png": Data("given".utf8),
+            "assets/asked.png": Data("asked".utf8),
+        ]
+        let manifest = try makeManifestData(
+            bundleId: "target",
+            assets: try files.mapValues { try #require(sha256($0, in: root)) }
+        )
+        let manifestURL = URL(string: "https://example.com/manifest.json")!
+        let givenURL = URL(string: "https://given.example.com/given.png.br")!
+        let downloads = MappingDownloadService(contents: [
+            manifestURL: manifest,
+            givenURL: try brotliCompress(files["assets/given.png"]!),
+            URL(string: "https://cdn.example.com/index.ios.bundle")!: files["index.ios.bundle"]!,
+            URL(string: "https://cdn.example.com/assets/asked.png")!: files["assets/asked.png"]!,
+        ])
+        let resolver = RecordingArtifactFileResolver()
+        let service = makeStorageService(
+            documentsDirectory: root,
+            downloadService: downloads,
+            builtInAssetResolver: MappingBuiltInAssetResolver(contents: [:])
+        )
+
+        let result = updateBundle(
+            service,
+            bundleId: "target",
+            manifestURL: manifestURL,
+            manifestHash: try #require(sha256(manifest, in: root)),
+            assets: ["assets/given.png": ChangedAssetDescriptor(fileUrl: givenURL, fileHash: "", fileCompression: "br", patch: nil)],
+            fileResolver: resolver
+        )
+
+        if case .failure(let error) = result { Issue.record("install failed: \(error)") }
+        #expect(resolver.requests == [["assets/asked.png", "index.ios.bundle"]])
+        #expect(downloads.requestedURLs.contains(givenURL))
+        let installed = root.appendingPathComponent("bundle-store/target")
+        for (path, data) in files {
+            #expect(try Data(contentsOf: installed.appendingPathComponent(path)) == data)
+        }
+    }
+
+    @Test
+    func artifactProtocolV2RejectsAGivenFileTheManifestDoesNotVouchFor() throws {
+        let root = try makeWorkingDirectory()
+        defer { cleanupWorkingDirectory(root) }
+        let manifest = try makeManifestData(
+            bundleId: "target",
+            assets: ["index.ios.bundle": try #require(sha256(Data("bundle".utf8), in: root))]
+        )
+        let manifestURL = URL(string: "https://example.com/manifest.json")!
+        let givenURL = URL(string: "https://given.example.com/index.ios.bundle")!
+        let service = makeStorageService(
+            documentsDirectory: root,
+            downloadService: MappingDownloadService(contents: [manifestURL: manifest, givenURL: Data("other".utf8)]),
+            builtInAssetResolver: MappingBuiltInAssetResolver(contents: [:])
+        )
+
+        let result = updateBundle(
+            service,
+            bundleId: "target",
+            manifestURL: manifestURL,
+            manifestHash: try #require(sha256(manifest, in: root)),
+            assets: ["index.ios.bundle": ChangedAssetDescriptor(fileUrl: givenURL, fileHash: "", fileCompression: nil, patch: nil)],
+            fileResolver: RecordingArtifactFileResolver()
+        )
+
+        if case .success = result { Issue.record("installed a file with the wrong hash") }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("bundle-store/target").path))
+    }
+
+    @Test(arguments: [
+        // Every other file came with its URL, so nothing is asked for.
+        (patchWorks: true, isOffered: true, base: "base", asked: [] as [[String]]),
+        // An older server sends no URLs.
+        (patchWorks: true, isOffered: false, base: "base", asked: [["assets/image.png"]]),
+        (patchWorks: false, isOffered: true, base: "base", asked: [["index.ios.bundle"]]),
+        // A patch for another bundle is not tried, so its file joins the others.
+        (patchWorks: true, isOffered: false, base: "other", asked: [["assets/image.png", "index.ios.bundle"]]),
+    ])
+    func artifactProtocolV2AsksForAPatchedFileOnlyWhenItsPatchCannotBeUsed(
+        patchWorks: Bool, isOffered: Bool, base: String, asked: [[String]]
+    ) throws {
+        let root = try makeWorkingDirectory()
+        defer { cleanupWorkingDirectory(root) }
+        let imagePath = "assets/image.png"
+        let image = Data("image".utf8)
+        let fixture = try makePatchFixture(in: root, extraTargetFiles: [imagePath: image])
+        let patch = patchWorks ? fixture.patch : Data("not a bsdiff patch".utf8)
+        let offeredURL = URL(string: "https://given.example.com/image.png")!
+        let downloads = MappingDownloadService(contents: [
+            fixture.manifestURL: fixture.manifest,
+            fixture.patchURL: patch,
+            offeredURL: image,
+            URL(string: "https://cdn.example.com/assets/image.png")!: image,
+            URL(string: "https://cdn.example.com/index.ios.bundle")!: fixture.target,
+        ])
+        let resolver = RecordingArtifactFileResolver()
+        let service = makeStorageService(documentsDirectory: root, preferences: fixture.preferences,
+            downloadService: downloads, builtInAssetResolver: MappingBuiltInAssetResolver(contents: [:]))
+        let offeredPatch = try #require(fixture.assets["index.ios.bundle"]?.patch)
+        var assets = ["index.ios.bundle": ChangedAssetDescriptor(fileUrl: nil, fileHash: "",
+            patch: BsdiffPatchDescriptor(algorithm: offeredPatch.algorithm, baseBundleId: base,
+                baseFileHash: offeredPatch.baseFileHash, patchFileHash: try #require(sha256(patch, in: root)),
+                patchUrl: offeredPatch.patchUrl))]
+        if isOffered { assets[imagePath] = ChangedAssetDescriptor(fileUrl: offeredURL, fileHash: "") }
+
+        let result = updateBundle(service, bundleId: "target", manifestURL: fixture.manifestURL,
+            manifestHash: fixture.manifestHash, assets: assets, fileResolver: resolver)
+
+        let isPatched = patchWorks && base == "base"
+        #expect((try? result.get()) == UpdateDelivery(method: isPatched ? .patch : .manifest, patchFallback: !patchWorks))
+        #expect(resolver.requests == asked)
+        #expect(downloads.requestedURLs.contains(offeredURL) == isOffered)
+        let installed = root.appendingPathComponent("bundle-store/target")
+        #expect(try Data(contentsOf: installed.appendingPathComponent("index.ios.bundle")) == fixture.target)
+        #expect(try Data(contentsOf: installed.appendingPathComponent(imagePath)) == image)
+    }
+
+    @Test
+    func installArtifactReadsTheFilesThatCameWithURLs() throws {
+        let icon = "https://cdn.example.com/files/icon.png.br"
+        let request = try #require(ArtifactStageRequest.parse([
+            "bundleId": "target",
+            "manifestUrl": "https://cdn.example.com/manifest.json",
+            "manifestFileHash": "hash",
+            "filesUrl": "https://updates.example.com/api/artifacts/v2/target/files",
+            "patch": [
+                "assetPath": "index.ios.bundle", "algorithm": "bsdiff", "baseBundleId": "base",
+                "baseFileHash": "base-hash", "patchFileHash": "patch-hash",
+                "patchUrl": "https://cdn.example.com/index.patch",
+            ],
+            "files": [
+                "index.ios.bundle": ["url": icon, "compression": NSNull()],
+                "assets/icon.png": ["url": icon, "compression": "br"],
+                "assets/sound.mp3": ["url": "https://cdn.example.com/files/sound.mp3", "compression": NSNull()],
+                "assets/no-url.png": ["compression": "br"],
+                "assets/file-url.png": ["url": "file:///tmp/icon.png", "compression": NSNull()],
+                "assets/no-host.png": ["url": "https://", "compression": NSNull()],
+                "assets/other-compression.png": ["url": icon, "compression": "zstd"],
+                "assets/not-an-object.png": icon,
+            ] as [String: Any],
+        ], protocolV2: true, onFilesResponse: nil, reject: { _, message, _ in Issue.record("rejected: \(message)") }))
+
+        #expect(Set(request.assets.keys) == ["index.ios.bundle", "assets/icon.png", "assets/sound.mp3"])
+        #expect(request.assets["index.ios.bundle"]?.patch != nil)
+        #expect(request.assets["index.ios.bundle"]?.fileUrl == nil)
+        #expect(request.assets["assets/icon.png"]?.fileUrl?.absoluteString == icon)
+        #expect(request.assets["assets/icon.png"]?.fileCompression == "br")
+        #expect(request.assets["assets/sound.mp3"]?.fileCompression == nil)
+    }
+
+    @Test
     func artifactProtocolV2RejectsAFileURLThatIsNotAbsoluteHTTP() throws {
         for fileURL in ["https://", "file:///tmp/payload", "ftp://cdn.example.com/index.ios.bundle"] {
             let root = try makeWorkingDirectory()
