@@ -552,6 +552,7 @@ export async function stageBundle(
             ...common,
             filesUrl: params.filesUrl,
             ...(params.patch ? { patch: params.patch } : {}),
+            ...(params.files ? { files: params.files } : {}),
             ...(params.requestHeaders
               ? { requestHeaders: params.requestHeaders }
               : {}),

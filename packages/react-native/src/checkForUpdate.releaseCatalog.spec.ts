@@ -523,7 +523,9 @@ describe("checkForUpdate Release catalog protocol", () => {
   it("lets native ask for the files it downloads, with the check's headers", async () => {
     const { checkForUpdate } = await import("./checkForUpdate");
     const { client, resolveArtifact } = createClient();
+    const files = { "a.png": { url: "https://cdn.example.com/a.png" } };
     resolveArtifact.mockResolvedValueOnce({
+      files,
       filesUrl: "https://updates.example.com/artifacts/v2/target/files",
       manifestFileHash: "manifest-hash",
       manifestUrl: "https://updates.example.com/manifest.json",
@@ -541,6 +543,7 @@ describe("checkForUpdate Release catalog protocol", () => {
     expect(mocks.stageBundle).toHaveBeenCalledWith(
       expect.objectContaining({
         bundleId: TARGET_BUNDLE_ID,
+        files,
         filesUrl: "https://updates.example.com/artifacts/v2/target/files",
         requestHeaders: { "x-api-key": "client-key" },
         requestTimeout: 60_000,

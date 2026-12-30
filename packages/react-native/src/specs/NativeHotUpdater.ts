@@ -33,8 +33,8 @@ export interface UpdateBundleParams {
 
 /**
  * Artifact protocol v2: no URL per file. Native reuses local files, chooses
- * the archive or files, and POSTs the paths it downloads one by one to
- * `filesUrl` for their URLs.
+ * the archive or files, and POSTs the paths it downloads one by one and has no
+ * URL for in `files` to `filesUrl`.
  */
 export interface InstallArtifactParams {
   bundleId: string;
@@ -44,6 +44,8 @@ export interface InstallArtifactParams {
   archiveUrl?: string | null;
   /** The Hermes bytecode patch from the running Bundle, with its `assetPath`. */
   patch?: UnsafeObject | null;
+  /** Files the server already gave URLs for, `{ url, compression? }` by asset path. */
+  files?: UnsafeObject | null;
   filesUrl: string;
   /** Headers for the `filesUrl` request, as the update check sent them. */
   requestHeaders?: UnsafeObject | null;

@@ -450,6 +450,7 @@ async function checkForReleaseCatalogUpdate(input: {
             ...staging,
             filesUrl: artifact.filesUrl,
             ...(artifact.patch ? { patch: artifact.patch } : {}),
+            ...(artifact.files ? { files: artifact.files } : {}),
             ...(options.requestHeaders
               ? { requestHeaders: options.requestHeaders }
               : {}),

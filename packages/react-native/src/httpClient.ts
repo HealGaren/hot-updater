@@ -4,6 +4,7 @@ import {
   canonicalizeAppVersion,
   encodeChannelKey,
   resolveBaseURL,
+  type ArtifactAssetFile,
   type ArtifactInfo,
   type ArtifactInfoV2,
   type ChangedAssetPatch,
@@ -40,8 +41,9 @@ export interface ArtifactRequest {
 
 /**
  * How native downloads a Bundle: with a URL for every file in artifact
- * protocol v1, or in v2 with only the Hermes patch, asking `filesUrl` for the
- * files it downloads one by one.
+ * protocol v1, or in v2 with the Hermes patch and the few `files` the server
+ * already gave URLs for, asking `filesUrl` for any other file it downloads one
+ * by one.
  */
 export type ResolvedArtifact =
   | {
@@ -55,6 +57,7 @@ export type ResolvedArtifact =
       readonly manifestFileHash: string;
       readonly archiveUrl?: string;
       readonly patch?: ChangedAssetPatch & { assetPath: string };
+      readonly files?: ArtifactInfoV2["files"];
       readonly filesUrl: string;
     };
 
@@ -141,6 +144,35 @@ const requireArtifactProtocolV2 = (info: ArtifactInfoV2): ArtifactInfoV2 => {
   return info;
 };
 
+/**
+ * The file URLs that came with the response, without any a device could not
+ * use: native asks for those, as it does for every file of a server that
+ * predates them.
+ */
+const readInlineFiles = (files: unknown): ArtifactInfoV2["files"] => {
+  if (typeof files !== "object" || files === null || Array.isArray(files)) {
+    return undefined;
+  }
+  const usable = Object.entries(files as Record<string, unknown>).filter(
+    (entry): entry is [string, ArtifactAssetFile] => {
+      const file = entry[1] as Partial<ArtifactAssetFile> | null;
+      if (
+        typeof file?.url !== "string" ||
+        (file.compression != null && file.compression !== "br")
+      ) {
+        return false;
+      }
+      try {
+        requireArtifactUrl(file.url);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  );
+  return usable.length > 0 ? Object.fromEntries(usable) : undefined;
+};
+
 const createSession = (
   baseURL: string,
   onResponse?: (response: UpdateHttpResponse) => void,
@@ -219,11 +251,13 @@ const createSession = (
       }
       return resolveV1();
     }
-    const { archiveUrl, manifestFileHash, manifestUrl, patch } =
+    const { archiveUrl, files, manifestFileHash, manifestUrl, patch } =
       requireArtifactProtocolV2(info);
+    const usableFiles = readInlineFiles(files);
     return {
       ...(archiveUrl ? { archiveUrl } : {}),
       ...(patch ? { patch } : {}),
+      ...(usableFiles ? { files: usableFiles } : {}),
       filesUrl: `${baseURL}/artifacts/v2/${target}/files`,
       manifestFileHash,
       manifestUrl,

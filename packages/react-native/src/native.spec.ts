@@ -752,6 +752,7 @@ describe("notifyAppReady", () => {
 
       await stageBundle({
         bundleId: "bundle-789",
+        files: { "a.png": { url: "https://example.com/files/a.png" } },
         filesUrl: "https://example.com/artifacts/v2/bundle-789/files",
         manifestFileHash: "sig:manifest",
         manifestUrl: "https://example.com/manifest.json",
@@ -771,6 +772,7 @@ describe("notifyAppReady", () => {
       expect(installArtifact).toHaveBeenCalledWith({
         bundleId: "bundle-789",
         channel: undefined,
+        files: { "a.png": { url: "https://example.com/files/a.png" } },
         filesUrl: "https://example.com/artifacts/v2/bundle-789/files",
         manifestFileHash: "sig:manifest",
         manifestUrl: "https://example.com/manifest.json",

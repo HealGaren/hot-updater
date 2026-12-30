@@ -194,6 +194,66 @@ describe("private HotUpdater HTTP client", () => {
     expect(resolveBaseURL).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    [
+      "with their URLs",
+      {
+        "a.png": { url: "https://cdn.example.com/a.png" },
+        "b.json": { compression: "br", url: "https://cdn.example.com/b.br" },
+      },
+      ["a.png", "b.json"],
+    ],
+    [
+      "without the ones a device cannot use",
+      {
+        "a.png": { url: "https://cdn.example.com/a.png" },
+        "gzip.png": { compression: "gzip", url: "https://cdn.example.com/g" },
+        "local.png": { url: "file:///data/a.png" },
+        "none.png": null,
+        "relative.png": { url: "/a.png" },
+      },
+      ["a.png"],
+    ],
+    ["not at all when none is usable", { "a.png": {} }, null],
+    ["not at all when they are no map", "a.png", null],
+  ])(
+    "passes on the files the response names %s",
+    async (_, files, expected) => {
+      mocks.fetchJSON.mockResolvedValueOnce({
+        artifactProtocolVersion: 2,
+        files,
+        manifestFileHash: "manifest-hash",
+        manifestUrl: "https://cdn.example.com/manifest.json",
+      });
+      const session = await createHttpClient(
+        "https://updates.example.com",
+      ).createSession();
+
+      const resolved = await session.resolveArtifact({
+        currentBundleId: "current",
+        targetBundleId: "target",
+      });
+
+      expect(resolved).toHaveProperty(
+        "filesUrl",
+        "https://updates.example.com/artifacts/v2/target/files",
+      );
+      if (expected === null) {
+        expect(resolved).not.toHaveProperty("files");
+      } else {
+        expect(resolved).toHaveProperty(
+          "files",
+          Object.fromEntries(
+            expected.map((path) => [
+              path,
+              (files as Record<string, unknown>)[path],
+            ]),
+          ),
+        );
+      }
+    },
+  );
+
   it("asks only artifact protocol v1 when native installs v1 only", async () => {
     const session = await createHttpClient(
       "https://updates.example.com",
