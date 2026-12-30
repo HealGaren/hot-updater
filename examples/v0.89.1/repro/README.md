@@ -57,9 +57,9 @@ a 420 dpi Pixel AVD.
 
 ## Steps
 
-1. Clone, apply the patch, install and build the packages.
+1. Clone this branch, install and build the packages.
 
-       git clone --filter=blob:none --depth 1 https://github.com/gronxb/hot-updater.git
+       git clone --filter=blob:none --depth 1 --branch repro/density-split https://github.com/HealGaren/hot-updater.git
        cd hot-updater
        pnpm install --no-frozen-lockfile \
          --filter '@examples/react-native-v89...' \
@@ -110,6 +110,6 @@ a 420 dpi Pixel AVD.
 
 The raw request log of the last run is `repro/.run/requests.ndjson`.
 
-Two changes in the patch only make the example runnable: `MainApplication.kt`
+Two changes in this branch only make the example runnable: `MainApplication.kt`
 did not pass `HotUpdater.getJSBundleFile()`, so a downloaded OTA never ran on
 Android, and the release manifest now allows cleartext HTTP to the local server.
