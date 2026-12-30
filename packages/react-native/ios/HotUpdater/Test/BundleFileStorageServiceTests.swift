@@ -2745,7 +2745,7 @@ struct BundleFileStorageServiceTests {
         )
 
         if case .failure(let error) = result { Issue.record("install failed: \(error)") }
-        #expect(resolver.requests.map(\.count) == [100, 50])
+        #expect(resolver.requests.map(\.count).sorted() == [50, 100])
         #expect(Set(resolver.requests.flatMap { $0 }) == Set(changed.keys))
         #expect(Set(downloads.requestedURLs) == Set([manifestURL] + changed.keys.map {
             URL(string: "https://cdn.example.com/\($0)")!
@@ -2753,6 +2753,43 @@ struct BundleFileStorageServiceTests {
         let installed = root.appendingPathComponent("bundle-store/target")
         #expect(try Data(contentsOf: installed.appendingPathComponent("assets/changed148.png")) == changed["assets/changed148.png"])
         #expect(try Data(contentsOf: installed.appendingPathComponent("assets/reused3.png")) == reused["assets/reused3.png"])
+    }
+
+    @Test
+    func artifactProtocolV2SendsItsFilesRequestsTogether() throws {
+        let root = try makeWorkingDirectory()
+        defer { cleanupWorkingDirectory(root) }
+        var files: [String: Data] = ["index.ios.bundle": Data("bundle".utf8)]
+        for index in 0..<249 {
+            files["assets/changed\(index).png"] = Data("changed\(index)".utf8)
+        }
+        let manifest = try makeManifestData(
+            bundleId: "target",
+            assets: try files.mapValues { try #require(sha256($0, in: root)) }
+        )
+        let manifestURL = URL(string: "https://example.com/manifest.json")!
+        var contents = [manifestURL: manifest]
+        for (path, data) in files {
+            contents[URL(string: "https://cdn.example.com/\(path)")!] = data
+        }
+        let resolver = MeetingArtifactFileResolver(expected: 3)
+        let service = makeStorageService(
+            documentsDirectory: root,
+            downloadService: MappingDownloadService(contents: contents),
+            builtInAssetResolver: MappingBuiltInAssetResolver(contents: [:])
+        )
+
+        let result = updateBundle(
+            service,
+            bundleId: "target",
+            manifestURL: manifestURL,
+            manifestHash: try #require(sha256(manifest, in: root)),
+            assets: [:],
+            fileResolver: resolver
+        )
+
+        if case .failure(let error) = result { Issue.record("install failed: \(error)") }
+        #expect(resolver.met)
     }
 
     @Test
@@ -6154,6 +6191,37 @@ private final class MappingDownloadService: DownloadService {
             completion(.failure(error))
         }
         return nil
+    }
+}
+
+/// Answers once `expected` requests are open at the same time, or fails.
+private final class MeetingArtifactFileResolver: ArtifactFileResolver {
+    private let condition = NSCondition()
+    private let expected: Int
+    private var open = 0
+
+    init(expected: Int) {
+        self.expected = expected
+    }
+
+    var met: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return open == expected
+    }
+
+    func resolve(paths: [String]) throws -> [String: ResolvedArtifactFile] {
+        condition.lock()
+        defer { condition.unlock() }
+        open += 1
+        condition.broadcast()
+        let deadline = Date(timeIntervalSinceNow: 5)
+        while open < expected {
+            guard condition.wait(until: deadline) else { throw ArtifactFileResolverError.invalidResponse }
+        }
+        return Dictionary(uniqueKeysWithValues: paths.map {
+            ($0, ResolvedArtifactFile(url: URL(string: "https://cdn.example.com/\($0)")!, compression: nil))
+        })
     }
 }
 

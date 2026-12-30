@@ -1,9 +1,11 @@
 package com.hotupdater
 
 import android.content.ContextWrapper
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -2836,7 +2838,7 @@ class BundleFileStorageServiceTest {
                 progressCallback = {},
             )
 
-            assertEquals(listOf(100, 50), resolver.requests.map { it.size })
+            assertEquals(listOf(50, 100), resolver.requests.map { it.size }.sorted())
             assertEquals(changed.keys, resolver.requests.flatten().toSet())
             assertEquals(
                 setOf(MANIFEST_URL) + changed.keys.map { "https://cdn.example.com/$it" },
@@ -2845,6 +2847,44 @@ class BundleFileStorageServiceTest {
             val targetDir = File(bundleStoreDir(root), "target")
             assertEquals("changed148", File(targetDir, "drawable-mdpi/changed148.png").readText())
             assertEquals("reused3", File(targetDir, "drawable-mdpi/reused3.png").readText())
+        }
+
+    @Test
+    fun `artifact protocol v2 sends its files requests together`() =
+        runBlocking {
+            val root = temporaryFolder.newFolder("artifact-files-together")
+            val contents =
+                mapOf("index.android.bundle" to "bundle") +
+                    (0 until 249).associate { "drawable-mdpi/changed$it.png" to "changed$it" }
+            val manifest = manifestJson(bundleId = "target", assets = contents.mapValues { sha256(root, it.value) })
+            val open = CountDownLatch(3)
+            val resolver =
+                object : ArtifactFileResolver {
+                    override suspend fun resolve(paths: List<String>): Map<String, ResolvedArtifactFile> {
+                        open.countDown()
+                        check(withContext(Dispatchers.IO) { open.await(5, TimeUnit.SECONDS) }) { "requests are not concurrent" }
+                        return paths.associateWith { ResolvedArtifactFile("https://cdn.example.com/$it", null) }
+                    }
+                }
+
+            createService(
+                root,
+                downloadService =
+                    BinaryMappingDownloadService(
+                        mapOf(MANIFEST_URL to manifest.toByteArray()) +
+                            contents.mapKeys { "https://cdn.example.com/${it.key}" }.mapValues { it.value.toByteArray() },
+                    ),
+                builtInAssetResolver = MappingBuiltInAssetResolver(emptyMap()),
+            ).updateBundle(
+                bundleId = "target",
+                manifestUrl = MANIFEST_URL,
+                manifestFileHash = sha256(root, manifest),
+                assets = emptyMap(),
+                fileResolver = resolver,
+                progressCallback = {},
+            )
+
+            assertEquals("changed248", File(File(bundleStoreDir(root), "target"), "drawable-mdpi/changed248.png").readText())
         }
 
     @Test

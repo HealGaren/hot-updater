@@ -316,6 +316,9 @@ class BundleFileStorageService(
         /** Files downloaded at once when the archive is not used. */
         private const val PARALLEL_FILE_DOWNLOADS = 16
 
+        /** Files requests sent at once; each has the server read a manifest and sign its URLs. */
+        private const val PARALLEL_FILES_REQUESTS = 6
+
         /**
          * What one request costs beyond the first [PARALLEL_FILE_DOWNLOADS], in
          * bytes: each waits a round trip for a free slot, about 100 ms, which
@@ -2344,21 +2347,26 @@ class BundleFileStorageService(
 
     /**
      * Asks [fileResolver] for the URLs of [downloads], in requests of at most
-     * [ArtifactFileResolver.ARTIFACT_FILES_REQUEST_LIMIT] paths.
+     * [ArtifactFileResolver.ARTIFACT_FILES_REQUEST_LIMIT] paths,
+     * [PARALLEL_FILES_REQUESTS] at a time.
      */
     private suspend fun resolveFileUrls(
         fileResolver: ArtifactFileResolver,
         downloads: MutableMap<String, ChangedAssetDescriptor>,
     ) {
-        for (paths in downloads.keys.sorted().chunked(ArtifactFileResolver.ARTIFACT_FILES_REQUEST_LIMIT)) {
-            val files =
-                try {
-                    fileResolver.resolve(paths)
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: Exception) {
-                    throw downloadError(error)
+        val requests = downloads.keys.sorted().chunked(ArtifactFileResolver.ARTIFACT_FILES_REQUEST_LIMIT)
+        val responses =
+            try {
+                coroutineScope {
+                    val permits = Semaphore(PARALLEL_FILES_REQUESTS)
+                    requests.map { paths -> async { permits.withPermit { fileResolver.resolve(paths) } } }.awaitAll()
                 }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                throw downloadError(error)
+            }
+        for ((paths, files) in requests.zip(responses)) {
             for (path in paths) {
                 val file = files[path] ?: throw HotUpdaterException.invalidBundle()
                 val url =
