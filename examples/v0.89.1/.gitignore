@@ -80,3 +80,9 @@ yarn-error.log
 
 # Public Hot Updater settings generated before bundling
 src/hotUpdaterBuildConfig.js
+
+# density split reproduction
+/assets/density/
+/src/densityImages.js
+/repro/.run/
+/repro/out/

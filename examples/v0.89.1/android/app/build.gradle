@@ -93,6 +93,9 @@ android {
             keyPassword 'android'
         }
     }
+    if (findProperty("densitySplit") == "false") {
+        bundle { density { enableSplit = false } }
+    }
     buildTypes {
         debug {
             signingConfig signingConfigs.debug

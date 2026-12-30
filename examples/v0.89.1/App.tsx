@@ -4,13 +4,16 @@ import {
   useHotUpdaterStore,
 } from "@hot-updater/react-native";
 import React from "react";
-import { Button, Modal, Text, View } from "react-native";
+import { Button, Image, Modal, ScrollView, Text, View } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 
 import {
   HOT_UPDATER_API_KEY,
   HOT_UPDATER_APP_BASE_URL,
 } from "./src/hotUpdaterBuildConfig";
+
+const densityImages: number[] = require("./src/densityImages");
+const JS_LABEL = "BUILT-IN";
 
 const formatUUIDv7Time = (uuid: string) =>
   new Date(
@@ -44,6 +47,7 @@ function App(): React.JSX.Element {
           <Text style={{ fontSize: 20, fontWeight: "bold", marginBottom: 12 }}>
             Hot Updater (Swift Package Manager)
           </Text>
+          <Text style={textStyle}>JS: {JS_LABEL}</Text>
           <Text style={textStyle} testID="bundleId">
             Bundle ID: {hotUpdater.getBundleId()}
           </Text>
@@ -59,6 +63,17 @@ function App(): React.JSX.Element {
           </Text>
           <Text style={textStyle}>Update: {Math.round(progress * 100)}%</Text>
           <Button title="Reload" onPress={() => hotUpdater.reload()} />
+          <ScrollView style={{ height: 400 }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+              {densityImages.map((source) => (
+                <Image
+                  key={source}
+                  source={source}
+                  style={{ width: 60, height: 60, margin: 2 }}
+                />
+              ))}
+            </View>
+          </ScrollView>
         </View>
       </SafeAreaView>
     </SafeAreaProvider>

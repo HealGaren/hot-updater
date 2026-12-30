@@ -1,48 +1,31 @@
-import { existsSync } from "node:fs";
-
+import { s3Storage } from "@hot-updater/aws";
 import { bare } from "@hot-updater/bare";
-import { supabaseDatabase, supabaseStorage } from "@hot-updater/supabase";
+import { standaloneRepository } from "@hot-updater/standalone";
 import { defineConfig, secret } from "hot-updater";
-import { apiKeys, insights, remoteConfig } from "hot-updater/plugins";
+import { insights, remoteConfig } from "hot-updater/plugins";
 
-if (existsSync(".env")) {
-  process.loadEnvFile(".env");
-}
-
-if (existsSync(".env.hotupdater")) {
-  process.loadEnvFile(".env.hotupdater");
-}
+process.loadEnvFile(".env.hotupdater");
 
 export default defineConfig({
-  nativeBuild: {
-    ios: {
-      release: {
-        bundleIdentifier: "com.hotupdaterexample",
-        scheme: "HotUpdaterExample",
-        configuration: "Release",
-      },
-      // CI builds this one through `hot-updater native-build ios` from a fresh ios/.
-      releaseSimulator: {
-        bundleIdentifier: "com.hotupdaterexample",
-        scheme: "HotUpdaterExample",
-        configuration: "Release",
-        simulator: true,
-      },
-    },
-    android: {
-      releaseApk: { packageName: "com.hotupdaterexample", aab: false },
-    },
-  },
   build: bare({ enableHermes: true }),
-  storage: supabaseStorage({
-    supabaseUrl: process.env.HOT_UPDATER_SUPABASE_URL!,
-    supabaseServiceRoleKey: secret("HOT_UPDATER_SUPABASE_SERVICE_ROLE_KEY"),
-    bucketName: process.env.HOT_UPDATER_SUPABASE_BUCKET_NAME!,
+  storage: s3Storage({
+    region: process.env.AWS_REGION!,
+    endpoint: process.env.AWS_S3_ENDPOINT!,
+    credentials: {
+      accessKeyId: secret("AWS_ACCESS_KEY_ID"),
+      secretAccessKey: secret("AWS_SECRET_ACCESS_KEY"),
+    },
+    bucketName: process.env.AWS_S3_METADATA_BUCKET!,
+    basePath: process.env.HOT_UPDATER_E2E_PROVIDER_NAMESPACE,
+    forcePathStyle: true,
   }),
-  database: supabaseDatabase({
-    supabaseUrl: process.env.HOT_UPDATER_SUPABASE_URL!,
-    supabaseServiceRoleKey: secret("HOT_UPDATER_SUPABASE_SERVICE_ROLE_KEY"),
+  database: standaloneRepository({
+    baseUrl: `${process.env.HOT_UPDATER_APP_BASE_URL}/admin`,
+    commonHeaders: {
+      Authorization: async () =>
+        `Bearer ${await secret("HOT_UPDATER_ADMIN_TOKEN")()}`,
+    },
   }),
-  plugins: [apiKeys(), insights(), remoteConfig()],
+  plugins: [insights(), remoteConfig()],
   updateStrategy: "appVersion",
 });
